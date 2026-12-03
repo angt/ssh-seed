@@ -1,5 +1,8 @@
 # ssh-seed
 
+Generates deterministic SSH keys from a 32-byte binary seed on the fly.
+Designed to pair with [angt/secret](https://github.com/angt/secret).
+
 ## Requirements
 
 - **Zig:** `0.17.1`
