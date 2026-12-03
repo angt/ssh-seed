@@ -276,9 +276,10 @@ fn formatPrivateKeyPem(
 
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
-        \\Usage: ssh-seed [algo] [-s] [-C comment]
+        \\Usage: ssh-seed [algo] [-s] [-C comment] [name]...
         \\
         \\Reads a 32-byte binary seed from stdin and prints the SSH key derived from it.
+        \\Give one or more names to derive a key. Their order, spelling and case matter.
         \\
         \\Algorithms:
         \\  mldsa44-ed25519  ML-DSA-44 + Ed25519 hybrid (default)
@@ -304,6 +305,7 @@ pub fn main(init: std.process.Init) !void {
     var algo: Algo = .mldsa44_ed25519;
     var want_private = false;
     var comment: []const u8 = "";
+    var names = std.crypto.hash.sha2.Sha256.init(.{});
     var has_args = false;
 
     var args_it = try init.minimal.args.iterateAllocator(init.gpa);
@@ -319,6 +321,8 @@ pub fn main(init: std.process.Init) !void {
             if (mem.findAny(u8, comment, "\r\n") != null) return error.InvalidComment;
         } else if (Algo.parse(arg)) |parsed| {
             algo = parsed;
+        } else if (arg.len > 0 and arg[0] != '-') {
+            names.update(arg[0 .. arg.len + 1]);
         } else {
             return error.InvalidArgument;
         }
@@ -330,11 +334,14 @@ pub fn main(init: std.process.Init) !void {
     var stdin = std.Io.File.stdin().readerStreaming(io, &.{});
     try stdin.interface.readSliceAll(&master_seed);
 
+    var seed = HkdfSha256.extract(&names.finalResult(), &master_seed);
+    defer std.crypto.secureZero(u8, &seed);
+
     const stdout = std.Io.File.stdout();
 
     if (!want_private) {
         var out_buf: [pub_line_buf_size]u8 = undefined;
-        const line = try formatPublicKey(io, algo, master_seed, comment, &out_buf);
+        const line = try formatPublicKey(io, algo, seed, comment, &out_buf);
         try stdout.writeStreamingAll(io, line);
         return;
     }
@@ -346,7 +353,7 @@ pub fn main(init: std.process.Init) !void {
     var pem_buf: [pem_buf_size]u8 = undefined;
     defer std.crypto.secureZero(u8, &pem_buf);
 
-    const pem = try formatPrivateKeyPem(io, algo, master_seed, checkint, comment, &pem_buf);
+    const pem = try formatPrivateKeyPem(io, algo, seed, checkint, comment, &pem_buf);
     try stdout.writeStreamingAll(io, pem);
 }
 

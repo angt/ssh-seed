@@ -26,16 +26,21 @@ head -c 32 /dev/urandom | secret set my-ssh-seed
 
 ### Print public key
 
+Names are optional. You can use several, like `my-old-server 2026 reset`.
+Use the same arguments in the same order when you load the private key.
+Names are case-sensitive. Quoting the whole phrase makes it one name and
+gives a different key. Algorithm names and words starting with `-` are reserved.
+
 ```sh
-secret show my-ssh-seed | ssh-seed
-secret show my-ssh-seed | ssh-seed p384
+secret show my-ssh-seed | ssh-seed my-old-server 2026 reset
+secret show my-ssh-seed | ssh-seed p384 work-server
 
 ```
 
 ### Load private key into ssh-agent (10 min)
 
 ```sh
-secret show my-ssh-seed | ssh-seed -s -C angt | ssh-add -t 600 -
-secret show my-ssh-seed | ssh-seed p384 -s | ssh-add -t 600 -
+secret show my-ssh-seed | ssh-seed -s my-old-server 2026 reset | ssh-add -t 600 -
+secret show my-ssh-seed | ssh-seed p384 -s -C angt work-server | ssh-add -t 600 -
 
 ```
