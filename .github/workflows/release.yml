@@ -1,0 +1,74 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.created
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - x86_64-windows-gnu
+          - aarch64-windows-gnu
+          - x86_64-macos
+          - aarch64-macos
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          cache-key: ${{ matrix.target }}
+
+      - if: matrix.target == 'x86_64-linux-musl'
+        run: zig build test
+
+      - run: zig build -Doptimize=ReleaseSafe -Dtarget="$TARGET" --prefix dist
+
+      - name: Package
+        working-directory: dist/bin
+        run: |
+          target=${TARGET%-musl}
+          target=${TARGET%-gnu}
+          name="ssh-seed-${GITHUB_REF_NAME#v}-${target}"
+          case "$target" in
+          (*-windows-*) archive="$name.zip"; zip "$archive" ssh-seed.exe ;;
+          (*) archive="$name.tar.gz"; tar -czf "$archive" ssh-seed ;;
+          esac
+          sha256sum "$archive" > "$name.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/bin/ssh-seed-*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
