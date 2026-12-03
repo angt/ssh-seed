@@ -44,7 +44,7 @@ jobs:
           target=${TARGET%-musl}
           target=${TARGET%-gnu}
           name="ssh-seed-${GITHUB_REF_NAME#v}-${target}"
-          case "$target" in
+          case "$TARGET" in
           (*-windows-*) archive="$name.zip"; zip "$archive" ssh-seed.exe ;;
           (*) archive="$name.tar.gz"; tar -czf "$archive" ssh-seed ;;
           esac
