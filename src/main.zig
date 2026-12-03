@@ -56,25 +56,17 @@ fn appendSshMpint(list: *std.ArrayList(u8), bytes: []const u8) !void {
     try list.appendSliceBounded(trimmed);
 }
 
-fn deriveP384KeyPair(prk: [HkdfSha256.prk_length]u8, label: []const u8) !struct {
-    kp: P384.KeyPair,
-    scalar: [48]u8,
-} {
-    var info_buf: [64]u8 = undefined;
-    var counter: u8 = 0;
-    while (counter < 255) : (counter += 1) {
-        var info: std.ArrayList(u8) = .initBuffer(&info_buf);
-        try info.appendSliceBounded(label);
-        if (counter > 0) try info.appendBounded(counter);
+fn deriveP384KeyPair(prk: [HkdfSha256.prk_length]u8, comptime label: []const u8) !P384.KeyPair {
+    var retry_label: [label.len + 1]u8 = undefined;
+    @memcpy(retry_label[0..label.len], label);
+    var candidate: P384.SecretKey = undefined;
+    defer std.crypto.secureZero(u8, &candidate.bytes);
 
-        var scalar: [48]u8 = undefined;
-        HkdfSha256.expand(&scalar, info.items, prk);
-        if (P384.SecretKey.fromBytes(scalar)) |sk| {
-            const kp = try P384.KeyPair.fromSecretKey(sk);
-            return .{ .kp = kp, .scalar = scalar };
-        } else |_| {
-            std.crypto.secureZero(u8, &scalar);
-        }
+    for (0..255) |counter| {
+        retry_label[label.len] = @intCast(counter);
+        HkdfSha256.expand(&candidate.bytes, if (counter == 0) label else &retry_label, prk);
+        P384.Curve.scalar.rejectNonCanonical(candidate.bytes, .big) catch continue;
+        return P384.KeyPair.fromSecretKey(candidate) catch continue;
     }
     return error.KeyDerivationFailed;
 }
@@ -134,35 +126,35 @@ fn buildKeyBlobs(
             defer std.crypto.secureZero(u8, mem.asBytes(&mldsa_kp.secret_key));
 
             var p384 = try deriveP384KeyPair(prk, "ssh-mldsa87-p384:p384");
-            defer std.crypto.secureZero(u8, &p384.scalar);
-            defer std.crypto.secureZero(u8, mem.asBytes(&p384.kp.secret_key));
+            defer std.crypto.secureZero(u8, &p384.secret_key.bytes);
 
             const mldsa_pk = mldsa_kp.public_key.toBytes();
-            const p384_pk = p384.kp.public_key.toUncompressedSec1();
-            var pub_concat: [mldsa_pk.len + p384_pk.len]u8 = undefined;
-            @memcpy(pub_concat[0..mldsa_pk.len], &mldsa_pk);
-            @memcpy(pub_concat[mldsa_pk.len..], &p384_pk);
+            const p384_pk = p384.public_key.toUncompressedSec1();
+            var pub_buf: [mldsa_pk.len + 4 + p384_pk.len]u8 = undefined;
+            var composite_pub: std.ArrayList(u8) = .initBuffer(&pub_buf);
+            try composite_pub.appendSliceBounded(&mldsa_pk);
+            try appendSshBytes(&composite_pub, &p384_pk);
 
             try appendSshBytes(pub_blob, name);
-            try appendSshBytes(pub_blob, &pub_concat);
+            try appendSshBytes(pub_blob, composite_pub.items);
 
             if (priv_sec) |ps| {
-                var priv_concat: [32 + 48]u8 = undefined;
-                defer std.crypto.secureZero(u8, &priv_concat);
-                @memcpy(priv_concat[0..32], &mldsa_seed);
-                @memcpy(priv_concat[32..80], &p384.scalar);
+                var priv_buf: [mldsa_seed.len + 4 + 1 + p384.secret_key.bytes.len]u8 = undefined;
+                defer std.crypto.secureZero(u8, &priv_buf);
+                var composite_priv: std.ArrayList(u8) = .initBuffer(&priv_buf);
+                try composite_priv.appendSliceBounded(&mldsa_seed);
+                try appendSshMpint(&composite_priv, &p384.secret_key.bytes);
 
                 try appendSshBytes(ps, name);
-                try appendSshBytes(ps, &pub_concat);
-                try appendSshBytes(ps, &priv_concat);
+                try appendSshBytes(ps, composite_pub.items);
+                try appendSshBytes(ps, composite_priv.items);
             }
         },
         .p384 => {
             var p384 = try deriveP384KeyPair(prk, "ecdsa-sha2-nistp384");
-            defer std.crypto.secureZero(u8, &p384.scalar);
-            defer std.crypto.secureZero(u8, mem.asBytes(&p384.kp.secret_key));
+            defer std.crypto.secureZero(u8, &p384.secret_key.bytes);
 
-            const q = p384.kp.public_key.toUncompressedSec1();
+            const q = p384.public_key.toUncompressedSec1();
 
             try appendSshBytes(pub_blob, name);
             try appendSshBytes(pub_blob, "nistp384");
@@ -172,7 +164,7 @@ fn buildKeyBlobs(
                 try appendSshBytes(ps, name);
                 try appendSshBytes(ps, "nistp384");
                 try appendSshBytes(ps, &q);
-                try appendSshMpint(ps, &p384.scalar);
+                try appendSshMpint(ps, &p384.secret_key.bytes);
             }
         },
     }
@@ -252,13 +244,6 @@ fn formatPrivateKeyPem(
     return pem.items;
 }
 
-fn readExact32(io: std.Io, file: std.Io.File) ![32]u8 {
-    var buf: [32]u8 = undefined;
-    var r = file.readerStreaming(io, &.{});
-    try r.interface.readSliceAll(&buf);
-    return buf;
-}
-
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
@@ -286,8 +271,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var master_seed = try readExact32(io, std.Io.File.stdin());
+    var master_seed: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &master_seed);
+    var stdin = std.Io.File.stdin().readerStreaming(io, &.{});
+    try stdin.interface.readSliceAll(&master_seed);
 
     const stdout = std.Io.File.stdout();
 
@@ -326,5 +313,45 @@ test "all algorithms deterministic public and private keys" {
         const pem = try formatPrivateKeyPem(algo, seed, 0x11223344, "test key", &pem_buf);
         try std.testing.expect(mem.startsWith(u8, pem, "-----BEGIN OPENSSH PRIVATE KEY-----\n"));
         try std.testing.expect(mem.endsWith(u8, pem, "-----END OPENSSH PRIVATE KEY-----\n"));
+    }
+}
+
+test "mldsa87-p384 encodes the point as an SSH string and the scalar as a positive mpint" {
+    const cases = [_]struct { seed_suffix: u16, mpint_len: usize }{
+        .{ .seed_suffix = 0, .mpint_len = 49 },
+        .{ .seed_suffix = 1, .mpint_len = 48 },
+        .{ .seed_suffix = 586, .mpint_len = 47 },
+    };
+    for (cases) |case| {
+        var seed: [32]u8 = @splat(0);
+        mem.writeInt(u16, seed[30..], case.seed_suffix, .big);
+        var pub_buf: [3072]u8 = undefined;
+        var priv_buf: [3200]u8 = undefined;
+        var pub_blob: std.ArrayList(u8) = .initBuffer(&pub_buf);
+        var priv_blob: std.ArrayList(u8) = .initBuffer(&priv_buf);
+        try buildKeyBlobs(.mldsa87_p384, seed, &pub_blob, &priv_blob);
+
+        const prk = HkdfSha256.extract("ssh-seed-v1", &seed);
+        const p384 = try deriveP384KeyPair(prk, "ssh-mldsa87-p384:p384");
+        const point = p384.public_key.toUncompressedSec1();
+        const name = "ssh-mldsa87-p384";
+        var public = std.Io.Reader.fixed(pub_blob.items);
+        try std.testing.expectEqual(name.len, try public.takeInt(u32, .big));
+        try std.testing.expectEqualSlices(u8, name, try public.take(name.len));
+        try std.testing.expectEqual(2592 + 4 + point.len, try public.takeInt(u32, .big));
+        const mldsa_public = try public.take(2592);
+        try std.testing.expectEqual(point.len, try public.takeInt(u32, .big));
+        try std.testing.expectEqualSlices(u8, &point, try public.take(point.len));
+        try std.testing.expectEqual(0, public.bufferedLen());
+
+        var private = std.Io.Reader.fixed(priv_blob.items);
+        try std.testing.expectEqualSlices(u8, pub_blob.items, try private.take(pub_blob.items.len));
+        try std.testing.expectEqual(32 + 4 + case.mpint_len, try private.takeInt(u32, .big));
+        const mldsa = try MLDSA87.KeyPair.generateDeterministic((try private.takeArray(32)).*);
+        try std.testing.expectEqualSlices(u8, &mldsa.public_key.toBytes(), mldsa_public);
+        try std.testing.expectEqual(case.mpint_len, try private.takeInt(u32, .big));
+        const padded = [1]u8{0} ++ p384.secret_key.bytes;
+        try std.testing.expectEqualSlices(u8, padded[padded.len - case.mpint_len ..], try private.take(case.mpint_len));
+        try std.testing.expectEqual(0, private.bufferedLen());
     }
 }
