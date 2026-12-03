@@ -270,7 +270,8 @@ pub fn main(init: std.process.Init) !void {
     var want_private = false;
     var comment: []const u8 = "";
 
-    var args_it = init.minimal.args.iterate();
+    var args_it = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args_it.deinit();
     _ = args_it.next();
     while (args_it.next()) |arg| {
         if (mem.eql(u8, arg, "private")) {
