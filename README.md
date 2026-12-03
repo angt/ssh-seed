@@ -35,7 +35,7 @@ secret show my-ssh-seed | ssh-seed p384
 ### Load private key into ssh-agent (10 min)
 
 ```sh
-secret show my-ssh-seed | ssh-seed private -C angt | ssh-add -t 600 -
-secret show my-ssh-seed | ssh-seed p384 private | ssh-add -t 600 -
+secret show my-ssh-seed | ssh-seed -s -C angt | ssh-add -t 600 -
+secret show my-ssh-seed | ssh-seed p384 -s | ssh-add -t 600 -
 
 ```

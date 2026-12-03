@@ -274,6 +274,26 @@ fn formatPrivateKeyPem(
     return pem.items;
 }
 
+fn printUsage(io: std.Io) !void {
+    try std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage: ssh-seed [algo] [-s] [-C comment]
+        \\
+        \\Reads a 32-byte binary seed from stdin and prints the SSH key derived from it.
+        \\
+        \\Algorithms:
+        \\  mldsa44-ed25519  ML-DSA-44 + Ed25519 hybrid (default)
+        \\  mldsa87-p384     ML-DSA-87 + P-384 hybrid
+        \\  p384             ECDSA P-384
+        \\  rsa4096          RSA 4096
+        \\
+        \\Options:
+        \\  -s               print the private key instead of the public key
+        \\  -C <comment>     attach a comment to the key
+        \\  -h, --help       show this help
+        \\
+    );
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
@@ -284,12 +304,15 @@ pub fn main(init: std.process.Init) !void {
     var algo: Algo = .mldsa44_ed25519;
     var want_private = false;
     var comment: []const u8 = "";
+    var has_args = false;
 
     var args_it = try init.minimal.args.iterateAllocator(init.gpa);
     defer args_it.deinit();
     _ = args_it.next();
     while (args_it.next()) |arg| {
-        if (mem.eql(u8, arg, "private")) {
+        has_args = true;
+        if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) return printUsage(io);
+        if (mem.eql(u8, arg, "-s")) {
             want_private = true;
         } else if (mem.eql(u8, arg, "-C")) {
             comment = args_it.next() orelse return error.MissingComment;
@@ -300,6 +323,7 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArgument;
         }
     }
+    if (!has_args and try std.Io.File.stdin().isTty(io)) return printUsage(io);
 
     var master_seed: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &master_seed);
