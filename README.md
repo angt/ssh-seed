@@ -11,7 +11,7 @@ Designed to pair with [angt/secret](https://github.com/angt/secret).
 
 ```sh
 zig build test
-zig build -Doptimize=ReleaseSafe install --prefix ~/.local
+zig build -Doptimize=ReleaseFast install --prefix ~/.local
 
 ```
 

@@ -24,7 +24,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -34,9 +34,9 @@ jobs:
           cache-key: ${{ matrix.target }}
 
       - if: matrix.target == 'x86_64-linux-musl'
-        run: zig build test
+        run: zig build test -Doptimize=ReleaseFast
 
-      - run: zig build -Doptimize=ReleaseSafe -Dtarget="$TARGET" --prefix dist
+      - run: zig build -Doptimize=ReleaseFast -Dtarget="$TARGET" --prefix dist
 
       - name: Package
         working-directory: dist/bin
