@@ -178,7 +178,7 @@ fn buildKeyBlobs(
     }
 }
 
-fn formatPublicKey(algo: Algo, master_seed: [32]u8, comment: []const u8, out_buf: []u8) ![]const u8 {
+fn formatPublicKey(algo: Algo, master_seed: [32]u8, out_buf: []u8) ![]const u8 {
     var pub_blob_buf: [3072]u8 = undefined;
     var pub_blob: std.ArrayList(u8) = .initBuffer(&pub_blob_buf);
     try buildKeyBlobs(algo, master_seed, &pub_blob, null);
@@ -190,10 +190,6 @@ fn formatPublicKey(algo: Algo, master_seed: [32]u8, comment: []const u8, out_buf
     try line.appendSliceBounded(algo.sshName());
     try line.appendBounded(' ');
     try line.appendSliceBounded(b64);
-    if (comment.len > 0) {
-        try line.appendBounded(' ');
-        try line.appendSliceBounded(comment);
-    }
     try line.appendBounded('\n');
     return line.items;
 }
@@ -201,7 +197,6 @@ fn formatPublicKey(algo: Algo, master_seed: [32]u8, comment: []const u8, out_buf
 fn formatPrivateKeyPem(
     algo: Algo,
     master_seed: [32]u8,
-    comment: []const u8,
     checkint: u32,
     out_buf: []u8,
 ) ![]const u8 {
@@ -215,7 +210,7 @@ fn formatPrivateKeyPem(
     try appendU32BE(&priv_sec, checkint);
     try appendU32BE(&priv_sec, checkint);
     try buildKeyBlobs(algo, master_seed, &pub_blob, &priv_sec);
-    try appendSshBytes(&priv_sec, comment);
+    try appendSshBytes(&priv_sec, "");
 
     const pad_len = (8 - (priv_sec.items.len % 8)) % 8;
     var pad_i: u8 = 1;
@@ -281,8 +276,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const comment = init.environ_map.get("USER") orelse "";
-
     var master_seed = try readExact32(io, std.Io.File.stdin());
     defer std.crypto.secureZero(u8, &master_seed);
 
@@ -290,7 +283,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (!want_private) {
         var out_buf: [pub_line_buf_size]u8 = undefined;
-        const line = try formatPublicKey(algo, master_seed, comment, &out_buf);
+        const line = try formatPublicKey(algo, master_seed, &out_buf);
         try stdout.writeStreamingAll(io, line);
         return;
     }
@@ -302,7 +295,7 @@ pub fn main(init: std.process.Init) !void {
     var pem_buf: [pem_buf_size]u8 = undefined;
     defer std.crypto.secureZero(u8, &pem_buf);
 
-    const pem = try formatPrivateKeyPem(algo, master_seed, comment, checkint, &pem_buf);
+    const pem = try formatPrivateKeyPem(algo, master_seed, checkint, &pem_buf);
     try stdout.writeStreamingAll(io, pem);
 }
 
@@ -313,14 +306,14 @@ test "all algorithms deterministic public and private keys" {
     for (algos) |algo| {
         var pub1: [pub_line_buf_size]u8 = undefined;
         var pub2: [pub_line_buf_size]u8 = undefined;
-        const k1 = try formatPublicKey(algo, seed, "test", &pub1);
-        const k2 = try formatPublicKey(algo, seed, "test", &pub2);
+        const k1 = try formatPublicKey(algo, seed, &pub1);
+        const k2 = try formatPublicKey(algo, seed, &pub2);
         try std.testing.expectEqualStrings(k1, k2);
         try std.testing.expect(mem.startsWith(u8, k1, algo.sshName()));
 
         var pem_buf: [pem_buf_size]u8 = undefined;
         defer std.crypto.secureZero(u8, &pem_buf);
-        const pem = try formatPrivateKeyPem(algo, seed, "", 0x11223344, &pem_buf);
+        const pem = try formatPrivateKeyPem(algo, seed, 0x11223344, &pem_buf);
         try std.testing.expect(mem.startsWith(u8, pem, "-----BEGIN OPENSSH PRIVATE KEY-----\n"));
         try std.testing.expect(mem.endsWith(u8, pem, "-----END OPENSSH PRIVATE KEY-----\n"));
     }
