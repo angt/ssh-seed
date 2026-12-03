@@ -3,11 +3,22 @@
 Generates deterministic SSH keys from a 32-byte binary seed on the fly.
 Designed to pair with [angt/secret](https://github.com/angt/secret).
 
-## Requirements
+## Supported keys
 
-- **Zig:** `0.17.1`
+| CLI argument                | Key type                       | Public key prefix     |
+| --------------------------- | ------------------------------ |---------------------- |
+| `mldsa44-ed25519` (default) | ML-DSA-44 + Ed25519 hybrid     | `ssh-mldsa44-ed25519` |
+| `mldsa87-p384`              | ML-DSA-87 + ECDSA P-384 hybrid | `ssh-mldsa87-p384`    |
+| `p384`                      | ECDSA P-384                    | `ecdsa-sha2-nistp384` |
+| `rsa4096`                   | 4096-bit RSA                   | `ssh-rsa`             |
 
-## Build
+## Install from a release
+
+Download prebuilt binaries from the [latest release](https://github.com/angt/ssh-seed/releases/latest).
+
+## Build from source
+
+Building from source requires Zig `0.17.1`.
 
 ```sh
 zig build test
