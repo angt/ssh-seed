@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const rsa = @import("rsa4096.zig");
 const mem = std.mem;
 const Ed25519 = std.crypto.sign.Ed25519;
 const P384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -14,12 +15,14 @@ const Algo = enum {
     mldsa44_ed25519,
     mldsa87_p384,
     p384,
+    rsa4096,
 
     fn sshName(self: Algo) []const u8 {
         return switch (self) {
             .mldsa44_ed25519 => "ssh-mldsa44-ed25519",
             .mldsa87_p384 => "ssh-mldsa87-p384",
             .p384 => "ecdsa-sha2-nistp384",
+            .rsa4096 => "ssh-rsa",
         };
     }
 
@@ -27,6 +30,7 @@ const Algo = enum {
         if (mem.eql(u8, arg, "mldsa44-ed25519")) return .mldsa44_ed25519;
         if (mem.eql(u8, arg, "mldsa87-p384")) return .mldsa87_p384;
         if (mem.eql(u8, arg, "p384")) return .p384;
+        if (mem.eql(u8, arg, "rsa4096")) return .rsa4096;
         return null;
     }
 };
@@ -72,6 +76,7 @@ fn deriveP384KeyPair(prk: [HkdfSha256.prk_length]u8, comptime label: []const u8)
 }
 
 fn buildKeyBlobs(
+    io: std.Io,
     algo: Algo,
     master_seed: [32]u8,
     pub_blob: *std.ArrayList(u8),
@@ -83,6 +88,30 @@ fn buildKeyBlobs(
     const name = algo.sshName();
 
     switch (algo) {
+        .rsa4096 => {
+            var seed: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &seed);
+            HkdfSha256.expand(&seed, "ssh-rsa4096", prk);
+
+            var n: [512]u8 = undefined;
+            const e = [_]u8{ 1, 0, 1 }; // 65537
+            var sk: rsa.Private = undefined;
+            defer std.crypto.secureZero(u8, mem.asBytes(&sk));
+            try rsa.generate(io, &seed, &n, if (priv_sec != null) &sk else null);
+
+            try appendSshBytes(pub_blob, name);
+            try appendSshMpint(pub_blob, &e);
+            try appendSshMpint(pub_blob, &n);
+            if (priv_sec) |ps| {
+                try appendSshBytes(ps, name);
+                try appendSshMpint(ps, &n);
+                try appendSshMpint(ps, &e);
+                try appendSshMpint(ps, &sk.d);
+                try appendSshMpint(ps, &sk.iqmp);
+                try appendSshMpint(ps, &sk.p);
+                try appendSshMpint(ps, &sk.q);
+            }
+        },
         .mldsa44_ed25519 => {
             var mldsa_seed: [32]u8 = undefined;
             var ed_seed: [32]u8 = undefined;
@@ -170,10 +199,10 @@ fn buildKeyBlobs(
     }
 }
 
-fn formatPublicKey(algo: Algo, master_seed: [32]u8, comment: []const u8, out_buf: []u8) ![]const u8 {
+fn formatPublicKey(io: std.Io, algo: Algo, master_seed: [32]u8, comment: []const u8, out_buf: []u8) ![]const u8 {
     var pub_blob_buf: [3072]u8 = undefined;
     var pub_blob: std.ArrayList(u8) = .initBuffer(&pub_blob_buf);
-    try buildKeyBlobs(algo, master_seed, &pub_blob, null);
+    try buildKeyBlobs(io, algo, master_seed, &pub_blob, null);
 
     var b64_buf: [4096]u8 = undefined;
     const b64 = std.base64.standard.Encoder.encode(&b64_buf, pub_blob.items);
@@ -191,6 +220,7 @@ fn formatPublicKey(algo: Algo, master_seed: [32]u8, comment: []const u8, out_buf
 }
 
 fn formatPrivateKeyPem(
+    io: std.Io,
     algo: Algo,
     master_seed: [32]u8,
     checkint: u32,
@@ -206,7 +236,7 @@ fn formatPrivateKeyPem(
 
     try appendU32BE(&priv_sec, checkint);
     try appendU32BE(&priv_sec, checkint);
-    try buildKeyBlobs(algo, master_seed, &pub_blob, &priv_sec);
+    try buildKeyBlobs(io, algo, master_seed, &pub_blob, &priv_sec);
     try appendSshBytes(&priv_sec, comment);
 
     const pad_len = (8 - (priv_sec.items.len % 8)) % 8;
@@ -247,7 +277,7 @@ fn formatPrivateKeyPem(
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
-    if (builtin.os.tag != .windows) {
+    if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
         std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
     }
 
@@ -280,7 +310,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (!want_private) {
         var out_buf: [pub_line_buf_size]u8 = undefined;
-        const line = try formatPublicKey(algo, master_seed, comment, &out_buf);
+        const line = try formatPublicKey(io, algo, master_seed, comment, &out_buf);
         try stdout.writeStreamingAll(io, line);
         return;
     }
@@ -292,25 +322,30 @@ pub fn main(init: std.process.Init) !void {
     var pem_buf: [pem_buf_size]u8 = undefined;
     defer std.crypto.secureZero(u8, &pem_buf);
 
-    const pem = try formatPrivateKeyPem(algo, master_seed, checkint, comment, &pem_buf);
+    const pem = try formatPrivateKeyPem(io, algo, master_seed, checkint, comment, &pem_buf);
     try stdout.writeStreamingAll(io, pem);
 }
 
 test "all algorithms deterministic public and private keys" {
     const seed: [32]u8 = @splat(0x42);
-    const algos = [_]Algo{ .mldsa44_ed25519, .mldsa87_p384, .p384 };
-
-    for (algos) |algo| {
+    for (std.enums.values(Algo)) |algo| {
         var pub1: [pub_line_buf_size]u8 = undefined;
         var pub2: [pub_line_buf_size]u8 = undefined;
-        const k1 = try formatPublicKey(algo, seed, "", &pub1);
-        const k2 = try formatPublicKey(algo, seed, "test key", &pub2);
+        const k1 = try formatPublicKey(std.testing.io, algo, seed, "", &pub1);
+        const k2 = try formatPublicKey(std.testing.io, algo, seed, "test key", &pub2);
         try std.testing.expectFmt(k2, "{s} test key\n", .{k1[0 .. k1.len - 1]});
         try std.testing.expect(mem.startsWith(u8, k1, algo.sshName()));
-
+        if (algo == .rsa4096) {
+            const encoded = k1["ssh-rsa ".len .. k1.len - 1];
+            var blob: [535]u8 = undefined;
+            try std.base64.standard.Decoder.decode(&blob, encoded);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(&blob, &digest, .{});
+            try std.testing.expectEqualStrings("8a6d725dbaec64f48e4a86ed48e26f6dd2c36033843ad90bd0ce281797a55e05", &std.fmt.bytesToHex(digest, .lower));
+        }
         var pem_buf: [pem_buf_size]u8 = undefined;
         defer std.crypto.secureZero(u8, &pem_buf);
-        const pem = try formatPrivateKeyPem(algo, seed, 0x11223344, "test key", &pem_buf);
+        const pem = try formatPrivateKeyPem(std.testing.io, algo, seed, 0x11223344, "test key", &pem_buf);
         try std.testing.expect(mem.startsWith(u8, pem, "-----BEGIN OPENSSH PRIVATE KEY-----\n"));
         try std.testing.expect(mem.endsWith(u8, pem, "-----END OPENSSH PRIVATE KEY-----\n"));
     }
@@ -329,7 +364,7 @@ test "mldsa87-p384 encodes the point as an SSH string and the scalar as a positi
         var priv_buf: [3200]u8 = undefined;
         var pub_blob: std.ArrayList(u8) = .initBuffer(&pub_buf);
         var priv_blob: std.ArrayList(u8) = .initBuffer(&priv_buf);
-        try buildKeyBlobs(.mldsa87_p384, seed, &pub_blob, &priv_blob);
+        try buildKeyBlobs(std.testing.io, .mldsa87_p384, seed, &pub_blob, &priv_blob);
 
         const prk = HkdfSha256.extract("ssh-seed-v1", &seed);
         const p384 = try deriveP384KeyPair(prk, "ssh-mldsa87-p384:p384");
