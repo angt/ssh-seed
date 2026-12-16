@@ -325,7 +325,7 @@ fn printUsage(io: std.Io) !void {
         \\  -e                 print the public key and expose it in the agent
         \\  -C <comment>       attach a comment to the key
         \\  -a, --agent        run a command or $SHELL with a host-bound SSH agent
-        \\  -f, --fingerprint  print the server key fingerprint using ssh
+        \\  -f, --fingerprint  print the unverified server key fingerprint
         \\  -h, --help         show this help
         \\
     );

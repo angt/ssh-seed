@@ -377,64 +377,33 @@ fn socketPath(init: std.process.Init, buf: *SocketPath) ![:0]const u8 {
         return error.NameTooLong;
 }
 
-fn readFingerprint(io: Io, server: *Io.net.Server, connection: *?Io.net.Stream) !Fingerprint {
-    const stream = try server.accept(io);
-    connection.* = stream;
-    var buf: [1024]u8 = undefined;
-    var reader = stream.reader(io, &buf);
-    var raw: [8192]u8 = undefined;
-    var bind = try receive(&reader.interface, &raw);
-    if (try bind.byte() != 27) return error.ExpectedBinding;
-    try bind.expect("session-bind@openssh.com");
-    return hostFingerprint((try verifyBinding(&bind)).hostkey);
-}
-
 pub fn getFingerprint(init: std.process.Init, host: []const u8) !Fingerprint {
-    const io = init.io;
-    var buf: SocketPath = undefined;
-    const path = try socketPath(init, &buf);
-    const addr = try Io.net.UnixAddress.init(path);
-    var server = try addr.listen(io, .{});
-    defer Io.Dir.deleteFileAbsolute(io, path) catch {};
-    defer server.deinit(io);
-
-    // Keep ssh blocked on its first agent request until we stop it.
-    var connection: ?Io.net.Stream = null;
-    defer if (connection) |stream| stream.close(io);
-    const option = try std.fmt.allocPrint(init.arena.allocator(), "-oIdentityAgent=\"{s}\"", .{path});
+    const len = @sizeOf(Fingerprint);
     childSignals();
-    var child = try std.process.spawn(io, .{
+    const result = try std.process.run(init.arena.allocator(), init.io, .{
         .argv = &.{
             "ssh",
-            "-T",
+            "-qT",
             "-Snone",
-            option,
-            "-oIdentityFile=none",
-            "-oPubkeyAuthentication=yes",
-            "-oPreferredAuthentications=publickey",
+            "-oBatchMode=yes",
+            "-oFingerprintHash=sha256",
+            "-oNoHostAuthenticationForLocalhost=no",
+            "-oVerifyHostKeyDNS=no",
+            "-oStrictHostKeyChecking=yes",
+            "-oPreferredAuthentications=none",
+            "-oIdentityAgent=none",
+            "-oKnownHostsCommand=/bin/sh -c 'case $0 in SHA256:*) printf %%s \"$0\" >&2; exit 1;; esac' %f",
             "--",
             host,
         },
-        .stdin = .ignore,
-        .stdout = .pipe,
+        .stdout_limit = .limited(0),
+        .stderr_limit = .limited(len),
     });
-    defer child.kill(io);
-
-    // If ssh fails before contacting the agent, its stdout pipe closes.
-    const Result = union(enum) {
-        key: anyerror!Fingerprint,
-        done: Io.File.ReadStreamingError!usize,
-    };
-    var results: [2]Result = undefined;
-    var select = Io.Select(Result).init(io, &results);
-    defer select.cancelDiscard();
-    var byte: [1]u8 = undefined;
-    try select.concurrent(.key, readFingerprint, .{ io, &server, &connection });
-    try select.concurrent(.done, Io.File.readStreaming, .{ child.stdout.?, io, &.{&byte} });
-    return switch (try select.await()) {
-        .key => |key_fp| key_fp,
-        .done => error.NoHostKey,
-    };
+    const fp = result.stderr;
+    if (fp.len != len or !mem.startsWith(u8, fp, "SHA256:")) return error.NoHostKey;
+    var digest: [32]u8 = undefined;
+    std.base64.standard_no_pad.Decoder.decode(&digest, fp["SHA256:".len..]) catch return error.NoHostKey;
+    return fp[0..len].*;
 }
 
 pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
