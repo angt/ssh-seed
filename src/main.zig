@@ -306,7 +306,7 @@ fn formatPrivateKeyPem(
 
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
-        \\Usage: ssh-seed [algo] [-s] [-C comment] [name]...
+        \\Usage: ssh-seed [algo] [-s|-e] [-C comment] [name]...
         \\       ssh-seed -a [command [args...]]
         \\       ssh-seed -f [user@]host
         \\
@@ -322,6 +322,7 @@ fn printUsage(io: std.Io) !void {
         \\
         \\Options:
         \\  -s                 print the private key instead of the public key
+        \\  -e                 print the public key and expose it in the agent
         \\  -C <comment>       attach a comment to the key
         \\  -a, --agent        run a command or $SHELL with a host-bound SSH agent
         \\  -f, --fingerprint  print the server key fingerprint using ssh
@@ -339,6 +340,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var algo: Algo = .mldsa44_ed25519;
     var want_private = false;
+    var expose = false;
     var comment: []const u8 = "";
     var names: Names = .{};
     var has_args = false;
@@ -366,6 +368,8 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (mem.eql(u8, arg, "-s")) {
             want_private = true;
+        } else if (mem.eql(u8, arg, "-e")) {
+            expose = true;
         } else if (mem.eql(u8, arg, "-C")) {
             comment = args_it.next() orelse return error.MissingComment;
             if (mem.findAny(u8, comment, "\r\n") != null) return error.InvalidComment;
@@ -382,20 +386,24 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (expose and want_private) return error.InvalidArgument;
+    if (expose and algo == .rsa4096) return error.UnsupportedAlgorithm;
     var master_seed: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &master_seed);
     const stdout = std.Io.File.stdout();
     const name_hash = names.hash.finalResult();
     var out_buf: [pub_line_buf_size]u8 = undefined;
     const from_stdin = try input.readStdin(io, &master_seed);
+    if (expose and from_stdin) return error.InvalidArgument;
     if (!from_stdin and has_posix and !want_private) {
         var buf: [3072]u8 = undefined;
-        if (try agent.publicKey(init, algo, &name_hash, &buf)) |blob| {
+        if (try agent.publicKey(init, algo, &name_hash, expose, &buf)) |blob| {
             const line = try formatPublicBlob(algo, blob, comment, &out_buf);
             try stdout.writeStreamingAll(io, line);
             return 0;
         }
     }
+    if (expose) return error.NoAgent;
     if (!from_stdin) {
         if (try input.readPassphrase(io, &master_seed)) |status| return status;
     }

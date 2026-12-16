@@ -40,9 +40,9 @@ ssh-seed p384 "$(ssh-seed -f user@example.org)"
 Add the public key to the remote account's `authorized_keys`, then
 connect with `ssh user@example.org`.
 
-`ssh-seed -f` asks SSH for the server's fingerprint. It works before
-you have login access and needs no seed. On the first connection,
-verify the fingerprint before accepting it.
+`ssh-seed -f` asks SSH for the server's fingerprint. It works before you
+have login access and needs no seed. On the first connection, verify the
+fingerprint before accepting it.
 
 The agent keeps the seed in memory for the lifetime of the command or
 shell. It creates a temporary socket and sets `SSH_AUTH_SOCK` for the
@@ -52,9 +52,9 @@ command.
 
 ### Pipe a binary seed
 
-`ssh-seed` reads the first 32 bytes and leaves any remaining input unread.
-It works with streams like `/dev/urandom` without waiting for EOF. The
-following commands use an existing entry named `seed` in
+`ssh-seed` reads the first 32 bytes and leaves any remaining input
+unread. It works with streams like `/dev/urandom` without waiting for
+EOF. The following commands use an existing entry named `seed` in
 [angt/secret](https://github.com/angt/secret).
 
 ```sh
@@ -66,8 +66,8 @@ Input takes precedence over the agent. Inputs of 1–31 bytes are
 rejected. With a terminal or empty stdin, public key requests first try
 the agent at `SSH_AUTH_SOCK`. If unavailable, `ssh-seed` prompts on
 `/dev/tty`. Starting an agent and exporting a private key (`-s`) always
-require a seed or passphrase. Anyone with socket access can request
-individual public keys.
+require a seed or passphrase. Use `-e` with the running agent and no
+seed on stdin.
 
 ### Passphrase recovery
 
@@ -79,15 +79,44 @@ tested across users.
 
 ### Host and algorithm selection
 
-The agent derives one identity per server key. Servers that share a
-key share an identity. Before a server changes keys, add your new
-public key to the server. Keep SSH host key checking enabled.
+The agent derives one identity per server key. Servers that share a key
+share an identity. Before a server changes keys, add your new public key
+to the server. Keep SSH host key checking enabled.
 
 The agent offers `mldsa87-p384`, `mldsa44-ed25519`, then `p384`. OpenSSH
 selects a supported key that the server has authorized. Register only
 the algorithms you want to allow. RSA-4096 remains available through the
-CLI. Use `IdentitiesOnly no` for automatic selection. An unbound
-`ssh-add -L` shows no keys. The agent signs only SSH login requests.
+CLI. Use `IdentitiesOnly no` for automatic selection.
+
+### Expose a key
+
+Inside `ssh-seed -a`, `-e` prints the public key and makes it available
+for login and signing until the agent exits.
+
+```sh
+ssh-seed -e p384 work > work.pub
+ssh-add -L
+ssh-keygen -Y sign -U -f work.pub -n file README.md
+```
+
+The agent lists the server-specific keys first, then exposed keys
+(newest first). SSH may offer any exposed key to any server, including
+keys used for Git. Anyone with socket access can expose keys and ask the
+agent to sign arbitrary data.
+
+### Sign Git commits and tags
+
+Leave `user.signingkey` unset to let Git expose the key automatically. A
+different seed signs with a different key.
+
+```ini
+[gpg]
+    format = ssh
+[gpg "ssh"]
+    defaultKeyCommand = sh -c 'printf key:: && ssh-seed -e p384 github/sign'
+[commit]
+    gpgsign = true
+```
 
 ### Store a fresh 32-byte binary seed (optional)
 
