@@ -309,7 +309,9 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
         return error.NameTooLong;
 
     defer std.crypto.secureZero(u8, &agent.master);
-    if (!try input.readStdin(io, &agent.master)) try input.readPassphrase(io, &agent.master);
+    if (!try input.readStdin(io, &agent.master)) {
+        if (try input.readPassphrase(io, &agent.master)) |status| return status;
+    }
 
     // Keep the seed stream out of the child, even if it is a seekable file.
     const tty = try input.openTty(io);

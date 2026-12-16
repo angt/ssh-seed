@@ -22,7 +22,11 @@ fn readRaw(r: *Io.Reader, master: *[32]u8) !bool {
     };
 }
 
-fn interrupt(_: posix.SIG) callconv(.c) void {}
+var last_signal = std.atomic.Value(u8).init(0);
+
+fn interrupt(sig: posix.SIG) callconv(.c) void {
+    last_signal.store(@intCast(@backingInt(sig)), .monotonic);
+}
 
 fn prompt(io: Io, tty: Io.File, buf: []u8) ![]const u8 {
     const old = try posix.tcgetattr(tty.handle);
@@ -81,13 +85,20 @@ pub fn readStdin(io: Io, master: *[32]u8) !bool {
     return readRaw(&reader.interface, master);
 }
 
-pub fn readPassphrase(io: Io, master: *[32]u8) !void {
+/// Return the exit status on cancellation, or null after deriving the seed.
+pub fn readPassphrase(io: Io, master: *[32]u8) !?u8 {
     if (!has_posix) return error.ExpectedBinarySeed;
     const tty = try openTty(io) orelse return error.NoSeedOrTerminal;
     defer tty.close(io);
     var buf: [256]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
-    try derive(io, master, try prompt(io, tty, &buf));
+    const passphrase = prompt(io, tty, &buf) catch |err| switch (err) {
+        error.Interrupted => return 128 + last_signal.load(.monotonic),
+        error.EmptyPassphrase, error.IncompletePassphrase => return 1,
+        else => return err,
+    };
+    try derive(io, master, passphrase);
+    return null;
 }
 
 test "read one seed without waiting for EOF, prompt only on empty input" {

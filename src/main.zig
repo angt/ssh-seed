@@ -386,7 +386,9 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
     }
-    if (!from_stdin) try input.readPassphrase(io, &master_seed);
+    if (!from_stdin) {
+        if (try input.readPassphrase(io, &master_seed)) |status| return status;
+    }
 
     var seed = deriveSeed(&master_seed, &name_hash);
     defer std.crypto.secureZero(u8, &seed);
