@@ -249,6 +249,50 @@ fn send(w: *Io.Writer, bytes: []const u8) !void {
 
 fn interrupt(_: std.posix.SIG) callconv(.c) void {}
 
+fn spriteRow(id: u8, y: usize) [9]u8 {
+    const sheet: [2][5][8][12]u8 = @bitCast((
+        \\|    o         () ()      /\   /\     ()   ()       ___        v V v        ___        _____  |
+        \\|  __|__       /   \      / `-' \     / `-' \     .'   '.      |___|       /___\      _|___|_ |
+        \\| ( o.o )     [ ^_^ ]    =( @w@ )=   d( >v< )b   (( OxO ))    < -Y- >    [| *u* |]    { +~+ } |
+        \\| /[ # ]\     /|___|\     o/|:|\o     <| * |>     u( + )u     ~(   )~     { === }     /| | |\ |
+        \\|  _| |_       d   b        / \        _/ \_       (_|_)       /___\       o   o     / | | | \|
+        \\|  \   /       (>o<)        \|/         ./\        _.~._       o   o      ---+---      \_v_/  |
+        \\|  .-^-.      .'   '.      _\|/_      _/___\_     (_____)      \___/       __|__      (_____) |
+        \\| ( o.O )     [ X_X ]    =( =w= )=   d( TvT )b   (( zxz ))    < $Y$ >    [| -uo |]    { o~^ } |
+        \\|_/| * |\_    o--+--o     (>   <)     /(   )\     (     )     <( @ )>     ~| X |~     \[ + ]/ |
+        \\| (_) (_)       / \       (")_(")      `-^-'      `~~~~~'      / | \        / \        _/ \_  |
+    ).*);
+    return sheet[id / 8][y][id % 8][1..10].*;
+}
+
+fn randomart(w: *Io.Writer, master: *const [32]u8) !void {
+    var digest: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&digest, "ssh-seed-randomart-v1", master);
+
+    var hats: [16]u8 = std.simd.iota(u8, 16);
+    var bodies = hats;
+    var art: [5][35]u8 = @splat(@splat(' '));
+    for (0..3) |i| {
+        const d = digest[5 * i ..][0..5];
+        const n = 16 - i;
+        const h = d[0] % n;
+        const b = d[1] % n;
+        const parts = [_]u8{ hats[h], hats[h], d[2] % 8, bodies[b], bodies[b] };
+        const eyes = spriteRow(d[3] % 16, 2);
+        const mouth = spriteRow(d[4] % 8, 2)[4];
+
+        const x = 1 + 12 * i;
+        for (&art, parts, 0..) |*row, id, y| row[x..][0..9].* = spriteRow(id, y);
+        art[2][x + 3 ..][0..3].* = .{ eyes[3], mouth, eyes[5] };
+
+        hats[h] = hats[n - 1];
+        bodies[b] = bodies[n - 1];
+    }
+    try w.writeByte('\n');
+    for (&art) |*row| try w.print("{s}\n", .{mem.trimEnd(u8, row, " ")});
+    try w.writeByte('\n');
+}
+
 pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     const io = init.io;
     const env = init.environ_map;
@@ -282,6 +326,13 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     try env.put("SSH_AUTH_SOCK", path);
     _ = env.swapRemove("SSH_AGENT_PID");
 
+    if (tty) |file| {
+        var art: [5 * 36 + 2]u8 = undefined;
+        var w = Io.Writer.fixed(&art);
+        try randomart(&w, &agent.master);
+        try file.writeStreamingAll(io, w.buffered());
+    }
+
     // Let the foreground command handle terminal interrupts. Caught signals
     // are reset to their default dispositions on exec.
     const action: std.posix.Sigaction = .{
@@ -308,6 +359,24 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
 
 fn field(comptime text: []const u8) [4 + text.len]u8 {
     return mem.toBytes(mem.nativeToBig(u32, text.len)) ++ text.*;
+}
+
+test "agent randomart is stable" {
+    const expected =
+        \\
+        \\    \|/        v V v       _.~._
+        \\   _\|/_       |___|      (_____)
+        \\  { $_$ }    [| @Y@ |]   d( *v* )b
+        \\ _/| * |\_    u( + )u     \[ + ]/
+        \\  (_) (_)      (_|_)       _/ \_
+        \\
+        \\
+    ;
+    var buf: [expected.len]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    const master: [32]u8 = @splat(0x42);
+    try randomart(&w, &master);
+    try std.testing.expectEqualStrings(expected, w.buffered());
 }
 
 test "only one literal, non-revoked name can identify a host key" {
