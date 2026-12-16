@@ -308,6 +308,7 @@ fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: ssh-seed [algo] [-s] [-C comment] [name]...
         \\       ssh-seed -a [command [args...]]
+        \\       ssh-seed -f [user@]host
         \\
         \\Read the first 32 bytes from stdin. With empty input, public keys use
         \\the running ssh-seed agent first, then the passphrase prompt.
@@ -320,10 +321,11 @@ fn printUsage(io: std.Io) !void {
         \\  rsa4096          RSA 4096
         \\
         \\Options:
-        \\  -s               print the private key instead of the public key
-        \\  -C <comment>     attach a comment to the key
-        \\  -a, --agent      run a command or $SHELL with a host-bound SSH agent
-        \\  -h, --help       show this help
+        \\  -s                 print the private key instead of the public key
+        \\  -C <comment>       attach a comment to the key
+        \\  -a, --agent        run a command or $SHELL with a host-bound SSH agent
+        \\  -f, --fingerprint  print the server key fingerprint using ssh
+        \\  -h, --help         show this help
         \\
     );
 }
@@ -345,6 +347,14 @@ pub fn main(init: std.process.Init) !u8 {
     defer args_it.deinit();
     _ = args_it.next();
     while (args_it.next()) |arg| {
+        if (!has_args and (mem.eql(u8, arg, "-f") or mem.eql(u8, arg, "--fingerprint"))) {
+            if (!has_posix) return error.UnsupportedPlatform;
+            const host = args_it.next() orelse return error.MissingHost;
+            if (host.len == 0 or args_it.next() != null) return error.InvalidArgument;
+            const fp = try agent.getFingerprint(init, host);
+            try std.Io.File.stdout().writeStreamingAll(io, &(fp ++ "\n".*));
+            return 0;
+        }
         if (!has_args and (mem.eql(u8, arg, "-a") or mem.eql(u8, arg, "--agent"))) {
             if (!has_posix) return error.UnsupportedPlatform;
             return agent.run(init, &args_it);

@@ -11,48 +11,8 @@ const public_extension = "ssh-seed-public@angt.github.io";
 
 const Agent = struct {
     io: Io,
-    home: []const u8,
     master: [32]u8,
     clients: std.atomic.Value(u32) = .init(0),
-
-    // A host key may have several pins, but must name exactly one identity.
-    fn hostname(a: *const Agent, hostkey: []const u8, buf: []u8) ![]const u8 {
-        var pk: Packet = .{ .bytes = hostkey };
-        const kind = try pk.string();
-        var encoded: [4096]u8 = undefined;
-        const encoder = std.base64.standard.Encoder;
-        if (encoder.calcSize(hostkey.len) > encoded.len) return error.HostKeyTooLong;
-        const b64 = encoder.encode(&encoded, hostkey);
-        var name: []const u8 = "";
-        for ([_][]const u8{ "known_hosts", "git_known_hosts" }) |file| {
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const path = try std.fmt.bufPrint(&path_buf, "{s}/.ssh/{s}", .{ a.home, file });
-            const f = Io.Dir.openFileAbsolute(a.io, path, .{}) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            defer f.close(a.io);
-            var line_buf: [16384]u8 = undefined;
-            var reader = f.readerStreaming(a.io, &line_buf);
-            while (try reader.interface.takeDelimiter('\n')) |line| {
-                var fields = mem.tokenizeAny(u8, line, " \t\r");
-                const first = fields.next() orelse continue;
-                if (first[0] == '#') continue;
-                const host = if (first[0] == '@') fields.next() orelse continue else first;
-                if (!mem.eql(u8, fields.next() orelse continue, kind)) continue;
-                if (!mem.eql(u8, fields.next() orelse continue, b64)) continue;
-                if (mem.eql(u8, first, "@revoked")) return error.RevokedHost;
-                if (first[0] == '@' or host[0] == '|') continue;
-                if (host.len > buf.len or mem.findAny(u8, host, "*,?!/\\\x00") != null)
-                    return error.AmbiguousHost;
-                if (name.len != 0 and !mem.eql(u8, name, host)) return error.AmbiguousHost;
-                @memcpy(buf[0..host.len], host);
-                name = buf[0..host.len];
-            }
-        }
-        if (name.len == 0) return error.UnknownHost;
-        return name;
-    }
 
     fn listen(a: *Agent, server: *Io.net.Server) void {
         var group: Io.Group = .init;
@@ -110,16 +70,7 @@ const Agent = struct {
             },
             else => return error.ExpectedBinding,
         }
-        const hostkey = try bind.string();
-        const session = try bind.string();
-        const proof = try bind.string();
-        if (try bind.byte() != 0) return error.Forwarded;
-        try bind.end();
-        if (session.len < 32 or session.len > 64) return error.InvalidSession;
-
-        var name_buf: [512]u8 = undefined;
-        const host = try a.hostname(hostkey, &name_buf);
-        try ssh.verifyHost(hostkey, proof, session);
+        const hostkey, const session = try verifyBinding(&bind);
         try send(w, &.{6});
 
         var request: [16384]u8 = undefined;
@@ -127,8 +78,9 @@ const Agent = struct {
         if (try list.byte() != 11) return error.ExpectedList;
         try list.end();
 
+        const fingerprint = hostFingerprint(hostkey);
         var names: key.Names = .{};
-        names.add(host);
+        names.add(&fingerprint);
         var seed = key.deriveSeed(&a.master, &names.hash.finalResult());
         defer std.crypto.secureZero(u8, &seed);
 
@@ -143,7 +95,7 @@ const Agent = struct {
             try key.buildKeyBlobs(a.io, algo, seed, &blob, .public);
             try key.appendSshBytes(&reply, blob.items);
             pubkey.* = reply.items[reply.items.len - blob.items.len ..];
-            try key.appendSshBytes(&reply, host);
+            try key.appendSshBytes(&reply, &fingerprint);
         }
         try send(w, reply.items);
 
@@ -216,6 +168,27 @@ pub fn publicKey(init: std.process.Init, algo: key.Algo, name_hash: *const [32]u
     const blob = reply.bytes;
     try reply.expect(algo.sshName());
     return blob;
+}
+
+fn verifyBinding(bind: *Packet) !struct { []const u8, []const u8 } {
+    const hostkey = try bind.string();
+    const session = try bind.string();
+    const proof = try bind.string();
+    if (try bind.byte() != 0) return error.Forwarded;
+    try bind.end();
+    if (session.len < 32 or session.len > 64) return error.InvalidSession;
+    try ssh.verifyHost(hostkey, proof, session);
+    return .{ hostkey, session };
+}
+
+const Fingerprint = [50]u8;
+
+fn hostFingerprint(hostkey: []const u8) Fingerprint {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(hostkey, &digest, .{});
+    var encoded: [43]u8 = undefined;
+    _ = std.base64.standard_no_pad.Encoder.encode(&encoded, &digest);
+    return "SHA256:".* ++ encoded;
 }
 
 fn checkAuth(data: []const u8, session: []const u8, hostkey: []const u8, algo: []const u8, requested: []const u8) !void {
@@ -293,6 +266,90 @@ fn randomart(w: *Io.Writer, master: *const [32]u8) !void {
     try w.writeByte('\n');
 }
 
+fn childSignals() void {
+    // Let the foreground command handle terminal interrupts. Caught signals
+    // are reset to their default dispositions on exec.
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = interrupt },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &action, null);
+    std.posix.sigaction(.QUIT, &action, null);
+}
+
+const SocketPath = @FieldType(std.posix.sockaddr.un, "path");
+
+fn socketPath(init: std.process.Init, buf: *SocketPath) ![:0]const u8 {
+    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
+    if (!Io.Dir.path.isAbsolute(home)) return error.InvalidHome;
+    var id: [4]u8 = undefined;
+    try init.io.randomSecure(&id);
+    return mem.printSentinel(buf, "{s}/.ssh/seed-agent.{x}", .{ home, id }, 0) catch
+        return error.NameTooLong;
+}
+
+fn readFingerprint(io: Io, server: *Io.net.Server, connection: *?Io.net.Stream) !Fingerprint {
+    const stream = try server.accept(io);
+    connection.* = stream;
+    var buf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &buf);
+    var raw: [8192]u8 = undefined;
+    var bind = try receive(&reader.interface, &raw);
+    if (try bind.byte() != 27) return error.ExpectedBinding;
+    try bind.expect("session-bind@openssh.com");
+    const hostkey, _ = try verifyBinding(&bind);
+    return hostFingerprint(hostkey);
+}
+
+pub fn getFingerprint(init: std.process.Init, host: []const u8) !Fingerprint {
+    const io = init.io;
+    var buf: SocketPath = undefined;
+    const path = try socketPath(init, &buf);
+    const addr = try Io.net.UnixAddress.init(path);
+    var server = try addr.listen(io, .{});
+    defer Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer server.deinit(io);
+
+    // Keep ssh blocked on its first agent request until we stop it.
+    var connection: ?Io.net.Stream = null;
+    defer if (connection) |stream| stream.close(io);
+    const option = try std.fmt.allocPrint(init.arena.allocator(), "-oIdentityAgent=\"{s}\"", .{path});
+    childSignals();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "ssh",
+            "-T",
+            "-Snone",
+            option,
+            "-oIdentityFile=none",
+            "-oPubkeyAuthentication=yes",
+            "-oPreferredAuthentications=publickey",
+            "--",
+            host,
+        },
+        .stdin = .ignore,
+        .stdout = .pipe,
+    });
+    defer child.kill(io);
+
+    // If ssh fails before contacting the agent, its stdout pipe closes.
+    const Result = union(enum) {
+        key: anyerror!Fingerprint,
+        done: Io.File.ReadStreamingError!usize,
+    };
+    var results: [2]Result = undefined;
+    var select = Io.Select(Result).init(io, &results);
+    defer select.cancelDiscard();
+    var byte: [1]u8 = undefined;
+    try select.concurrent(.key, readFingerprint, .{ io, &server, &connection });
+    try select.concurrent(.done, Io.File.readStreaming, .{ child.stdout.?, io, &.{&byte} });
+    return switch (try select.await()) {
+        .key => |key_fp| key_fp,
+        .done => error.NoHostKey,
+    };
+}
+
 pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     const io = init.io;
     const env = init.environ_map;
@@ -300,14 +357,9 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     while (args.next()) |arg| try argv.append(arena, arg);
 
-    var agent: Agent = .{ .io = io, .home = env.get("HOME") orelse return error.MissingHome, .master = undefined };
-    if (!Io.Dir.path.isAbsolute(agent.home)) return error.InvalidHome;
-    var id: [4]u8 = undefined;
-    try io.randomSecure(&id);
-    var buf: @FieldType(std.posix.sockaddr.un, "path") = undefined;
-    const path = mem.printSentinel(&buf, "{s}/.ssh/seed-agent.{x}", .{ agent.home, id }, 0) catch
-        return error.NameTooLong;
-
+    var buf: SocketPath = undefined;
+    const path = try socketPath(init, &buf);
+    var agent: Agent = .{ .io = io, .master = undefined };
     defer std.crypto.secureZero(u8, &agent.master);
     if (!try input.readStdin(io, &agent.master)) {
         if (try input.readPassphrase(io, &agent.master)) |status| return status;
@@ -335,15 +387,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
         try file.writeStreamingAll(io, w.buffered());
     }
 
-    // Let the foreground command handle terminal interrupts. Caught signals
-    // are reset to their default dispositions on exec.
-    const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = interrupt },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(.INT, &action, null);
-    std.posix.sigaction(.QUIT, &action, null);
+    childSignals();
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .environ_map = env,
@@ -381,31 +425,13 @@ test "agent randomart is stable" {
     try std.testing.expectEqualStrings(expected, w.buffered());
 }
 
-test "only one literal, non-revoked name can identify a host key" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDir(t.io, ".ssh", .fromMode(0o700));
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const a: Agent = .{ .io = t.io, .home = path[0..try tmp.dir.realPath(t.io, &path)], .master = @splat(0) };
+test "host fingerprint matches ssh-keygen -lf" {
     const pk = field("ssh-ed25519") ++ field("0123456789abcdef0123456789abcdef");
-    const pin = " ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVm";
-    var buf: [512]u8 = undefined;
-    const file = ".ssh/known_hosts";
-    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "|1|salt|hash" ++ pin });
-    try t.expectError(error.UnknownHost, a.hostname(&pk, &buf));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "a,b" ++ pin });
-    try t.expectError(error.AmbiguousHost, a.hostname(&pk, &buf));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "a" ++ pin ++ " comment\n" });
-    try t.expectEqualStrings("a", try a.hostname(&pk, &buf));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".ssh/git_known_hosts", .data = "b" ++ pin });
-    try t.expectError(error.AmbiguousHost, a.hostname(&pk, &buf));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".ssh/git_known_hosts", .data = "@revoked a" ++ pin });
-    try t.expectError(error.RevokedHost, a.hostname(&pk, &buf));
+    try std.testing.expectEqualStrings("SHA256:r0jjAatH+rPa97KMRB4yEkCq0GlcmkYyacWqmoyiTwI", &hostFingerprint(&pk));
 }
 
 test "an unbound client sees no identities and forwarding is refused" {
-    const a: Agent = .{ .io = std.testing.io, .home = "", .master = @splat(0) };
+    const a: Agent = .{ .io = std.testing.io, .master = @splat(0) };
     var buf: [32]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     var list = Io.Reader.fixed(&field("\x0b"));
@@ -418,7 +444,7 @@ test "an unbound client sees no identities and forwarding is refused" {
 
 test "public lookup returns one key and rejects trailing data" {
     const t = std.testing;
-    const a: Agent = .{ .io = t.io, .home = "", .master = @splat(1) };
+    const a: Agent = .{ .io = t.io, .master = @splat(1) };
     const hash: [32]u8 = @splat(2);
     const request = comptime "\x1b".* ++ field(public_extension) ++ field("ecdsa-sha2-nistp384") ++ hash;
     var r = Io.Reader.fixed(&field(&request));

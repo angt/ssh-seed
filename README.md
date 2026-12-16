@@ -29,21 +29,20 @@ zig build -Doptimize=fast install -p ~/.local
 
 ### Run the agent
 
-Start a shell with a long and unique passphrase. Inside that shell,
-print a public key without entering the passphrase again.
+Start the agent and enter a long, unique passphrase. Then print your
+public key for the server.
 
 ```sh
 ssh-seed -a
-ssh-seed p384 example.org
+ssh-seed p384 "$(ssh-seed -f user@example.org)"
 ```
 
-Add the public key to the remote account's `authorized_keys`. Use the
-exact name from `known_hosts`, including `[host]:port` if present. You
-can also run a single command.
+Add the public key to the remote account's `authorized_keys`, then
+connect with `ssh user@example.org`.
 
-```sh
-ssh-seed -a ssh user@example.org
-```
+`ssh-seed -f` asks SSH for the server's fingerprint. It works before
+you have login access and needs no seed. On the first connection,
+verify the fingerprint before accepting it.
 
 The agent keeps the seed in memory for the lifetime of the command or
 shell. It creates a temporary socket and sets `SSH_AUTH_SOCK` for the
@@ -59,7 +58,7 @@ following commands use an existing entry named `seed` in
 [angt/secret](https://github.com/angt/secret).
 
 ```sh
-secret dump seed | ssh-seed p384 example.org
+secret dump seed | ssh-seed p384 "$(ssh-seed -f user@example.org)"
 secret dump seed | ssh-seed -a
 ```
 
@@ -74,18 +73,15 @@ individual public keys.
 
 There is no seed file or passphrase verifier. A typo produces different
 keys. Changing the passphrase changes every derived key. Use a randomly
-generated passphrase because a known public key and hostname allow
-offline guessing. The fixed salt allows the same guess to be tested
-across users.
+generated passphrase because a known public key and server fingerprint
+allow offline guessing. The fixed salt allows the same guess to be
+tested across users.
 
 ### Host and algorithm selection
 
-OpenSSH sends a signed session binding with the server's host key. The
-agent verifies it and looks up a single literal name for that key across
-both files. Hashed entries and CA entries are skipped. Unknown, revoked,
-ambiguous and forwarded bindings are refused. Keep SSH host key checking
-enabled. The remote username is part of the signed request. All users on
-a host share the same derived identity.
+The agent derives one identity per server key. Servers that share a
+key share an identity. Before a server changes keys, add your new
+public key to the server. Keep SSH host key checking enabled.
 
 The agent offers `mldsa87-p384`, `mldsa44-ed25519`, then `p384`. OpenSSH
 selects a supported key that the server has authorized. Register only
