@@ -306,7 +306,8 @@ fn formatPrivateKeyPem(
 
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
-        \\Usage: ssh-seed [algo] [-s|-e] [-C comment] [name]...
+        \\Usage: ssh-seed [algo] [-s|-e|-d] [-C comment] [name]...
+        \\       ssh-seed -D
         \\       ssh-seed -a [command [args...]]
         \\       ssh-seed -f [user@]host
         \\
@@ -322,7 +323,9 @@ fn printUsage(io: std.Io) !void {
         \\
         \\Options:
         \\  -s                 print the private key instead of the public key
-        \\  -e                 print the public key and expose it in the agent
+        \\  -e                 expose this key in the agent and print it
+        \\  -d                 remove this key from the agent
+        \\  -D                 remove all keys from the agent
         \\  -C <comment>       attach a comment to the key
         \\  -a, --agent        run a command or $SHELL with a host-bound SSH agent
         \\  -f, --fingerprint  print the unverified server key fingerprint
@@ -340,7 +343,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var algo: Algo = .mldsa44_ed25519;
     var want_private = false;
-    var expose = false;
+    var action: agent.Action = .public;
     var comment: []const u8 = "";
     var names: Names = .{};
     var has_args = false;
@@ -361,6 +364,12 @@ pub fn main(init: std.process.Init) !u8 {
             if (!has_posix) return error.UnsupportedPlatform;
             return agent.run(init, &args_it);
         }
+        if (!has_args and mem.eql(u8, arg, "-D")) {
+            if (args_it.next() != null) return error.InvalidArgument;
+            if (!has_posix) return error.UnsupportedPlatform;
+            action = .clear;
+            break;
+        }
         has_args = true;
         if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             try printUsage(io);
@@ -368,8 +377,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (mem.eql(u8, arg, "-s")) {
             want_private = true;
-        } else if (mem.eql(u8, arg, "-e")) {
-            expose = true;
+        } else if (mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "-d")) {
+            const op: agent.Action = if (arg[1] == 'e') .expose else .remove;
+            if (action != .public and action != op) return error.InvalidArgument;
+            action = op;
         } else if (mem.eql(u8, arg, "-C")) {
             comment = args_it.next() orelse return error.MissingComment;
             if (mem.findAny(u8, comment, "\r\n") != null) return error.InvalidComment;
@@ -386,24 +397,26 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    if (expose and want_private) return error.InvalidArgument;
-    if (expose and algo == .rsa4096) return error.UnsupportedAlgorithm;
+    if (action != .public and want_private) return error.InvalidArgument;
+    if (action != .public and algo == .rsa4096) return error.UnsupportedAlgorithm;
+    const name_hash = names.hash.finalResult();
+    const removing = action == .remove or action == .clear;
     var master_seed: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &master_seed);
     const stdout = std.Io.File.stdout();
-    const name_hash = names.hash.finalResult();
     var out_buf: [pub_line_buf_size]u8 = undefined;
-    const from_stdin = try input.readStdin(io, &master_seed);
-    if (expose and from_stdin) return error.InvalidArgument;
+    const from_stdin = !removing and try input.readStdin(io, &master_seed);
+    if (action == .expose and from_stdin) return error.InvalidArgument;
     if (!from_stdin and has_posix and !want_private) {
         var buf: [3072]u8 = undefined;
-        if (try agent.publicKey(init, algo, &name_hash, expose, &buf)) |blob| {
+        if (try agent.requestKey(init, algo, &name_hash, action, &buf)) |blob| {
+            if (removing) return 0;
             const line = try formatPublicBlob(algo, blob, comment, &out_buf);
             try stdout.writeStreamingAll(io, line);
             return 0;
         }
     }
-    if (expose) return error.NoAgent;
+    if (action != .public) return error.NoAgent;
     if (!from_stdin) {
         if (try input.readPassphrase(io, &master_seed)) |status| return status;
     }
