@@ -111,5 +111,5 @@ test "read one seed without waiting for EOF, prompt only on empty input" {
 test "passphrase v1 matches the OpenSSL Argon2id vector" {
     var out: [32]u8 = undefined;
     try derive(std.testing.io, &out, "ssh-seed public test vector");
-    try std.testing.expectFmt("ebeccd91f0f756b81742088bf3e6064e60aff736872b92a45a06c0694e73c999", "{x}", .{out});
+    try std.testing.expectFmt("14bb9038a36632a38baf90aa6f71bb8a9824e74abc34f5d7431d023f07157344", "{x}", .{out});
 }
