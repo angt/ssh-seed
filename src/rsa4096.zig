@@ -6,7 +6,10 @@ const Prime = ff.Modulus(2048);
 const Wide = ff.Uint(4096 + 17);
 const e = 65537;
 const Small = ff.Modulus(17);
-const mod_e = Small.fromPrimitive(u17, e) catch unreachable;
+const mod_e = blk: {
+    @setEvalBranchQuota(2_000);
+    break :blk Small.fromPrimitive(u17, e) catch unreachable;
+};
 
 pub const Private = struct { d: [512]u8, iqmp: Factor, p: Factor, q: Factor };
 
