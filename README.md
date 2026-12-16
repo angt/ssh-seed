@@ -21,8 +21,7 @@ Download prebuilt binaries from the [latest release](https://github.com/angt/ssh
 Building from source requires Zig `0.17.1`.
 
 ```sh
-zig build test
-zig build -Doptimize=ReleaseFast install --prefix ~/.local
+zig build -Doptimize=fast install -p ~/.local
 
 ```
 
