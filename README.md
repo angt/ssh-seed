@@ -34,7 +34,7 @@ passphrase, then print your public key for the server.
 
 ```sh
 ssh-seed
-ssh-seed p384 "$(ssh-seed -f user@example.org)"
+ssh-seed p384 -x user@example.org
 ```
 
 Add the public key to the remote account's `authorized_keys`, then
@@ -46,9 +46,10 @@ To run a single command with the agent, use `--`.
 ssh-seed -- ssh user@example.org
 ```
 
-`ssh-seed -f` asks SSH for the server's fingerprint. It works before you
-have login access and needs no seed. On the first connection, verify the
-fingerprint before accepting it.
+`-x` asks SSH for the server's fingerprint. It works before you have
+login access and needs no seed. On the first connection, verify the
+fingerprint before accepting it. Use brackets around IPv6 addresses,
+even on the default port.
 
 The agent keeps the seed in memory for the lifetime of the command or
 shell. It creates a temporary socket and sets `SSH_AUTH_SOCK` for the
@@ -64,7 +65,7 @@ EOF. The following commands use an existing entry named `seed` in
 [angt/secret](https://github.com/angt/secret).
 
 ```sh
-secret dump seed | ssh-seed p384 "$(ssh-seed -f user@example.org)"
+secret dump seed | ssh-seed p384 -x user@example.org
 secret dump seed | ssh-seed
 ```
 

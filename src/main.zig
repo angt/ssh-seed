@@ -1,5 +1,6 @@
 const std = @import("std");
 const agent = @import("agent.zig");
+const host = @import("host.zig");
 const input = @import("seed.zig");
 const ssh = @import("ssh.zig");
 const rsa = @import("rsa4096.zig");
@@ -303,8 +304,8 @@ fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: ssh-seed [-- command [args...]]
         \\       ssh-seed [algo] [-s|-e|-d] [-C comment] [name]...
+        \\       ssh-seed [algo] -x [-C comment] [user@]host[:port]
         \\       ssh-seed -D
-        \\       ssh-seed -f [user@]host
         \\
         \\With no arguments, start $SHELL with the SSH agent.
         \\Use -- to run a command with the agent instead.
@@ -320,13 +321,13 @@ fn printUsage(io: std.Io) !void {
         \\  rsa4096          RSA 4096
         \\
         \\Options:
-        \\  -s                 print the private key instead of the public key
-        \\  -e                 expose this key in the agent and print it
-        \\  -d                 remove this key from the agent
-        \\  -D                 remove all keys from the agent
-        \\  -C <comment>       attach a comment to the key
-        \\  -f, --fingerprint  print the unverified server key fingerprint
-        \\  -h, --help         show this help
+        \\  -s               print the private key instead of the public key
+        \\  -e               expose this key in the agent and print it
+        \\  -d               remove this key from the agent
+        \\  -x               print your public key for a host
+        \\  -D               remove all keys from the agent
+        \\  -C <comment>     attach a comment to the key
+        \\  -h, --help       show this help
         \\
     );
 }
@@ -343,55 +344,57 @@ pub fn main(init: std.process.Init) !u8 {
     var action: agent.Action = .public;
     var comment: []const u8 = "";
     var names: Names = .{};
-    var has_args = false;
+    var state: enum { start, options, names, host } = .start;
 
     var args_it = try init.minimal.args.iterateAllocator(init.gpa);
     defer args_it.deinit();
     _ = args_it.next();
     while (args_it.next()) |arg| {
-        if (!has_args and (mem.eql(u8, arg, "-f") or mem.eql(u8, arg, "--fingerprint"))) {
-            if (!has_posix) return error.UnsupportedPlatform;
-            const host = args_it.next() orelse return error.MissingHost;
-            if (host.len == 0 or args_it.next() != null) return error.InvalidArgument;
-            const fp = try agent.getFingerprint(init, host);
-            try std.Io.File.stdout().writeStreamingAll(io, &(fp ++ "\n".*));
-            return 0;
-        }
-        if (!has_args and mem.eql(u8, arg, "--")) {
+        if (state == .start and mem.eql(u8, arg, "--")) {
             if (!has_posix) return error.UnsupportedPlatform;
             return agent.run(init, &args_it);
         }
-        if (!has_args and mem.eql(u8, arg, "-D")) {
+        if (state == .start and mem.eql(u8, arg, "-D")) {
             if (args_it.next() != null) return error.InvalidArgument;
             if (!has_posix) return error.UnsupportedPlatform;
             action = .clear;
             break;
         }
-        has_args = true;
+        if (state == .start) state = .options;
         if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             try printUsage(io);
             return 0;
         }
-        if (mem.eql(u8, arg, "-s")) {
+        if (mem.eql(u8, arg, "-C")) {
+            comment = args_it.next() orelse return error.MissingComment;
+            if (mem.findAny(u8, comment, "\r\n") != null) return error.InvalidComment;
+        } else if (state == .host) {
+            if (arg.len == 0 or arg[0] == '-' or args_it.next() != null) return error.InvalidArgument;
+            names.add(&try host.fetch(io, arg));
+            break;
+        } else if (mem.eql(u8, arg, "-x")) {
+            if (state == .names or want_private or action != .public) return error.InvalidArgument;
+            state = .host;
+        } else if (mem.eql(u8, arg, "-s")) {
             want_private = true;
         } else if (mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "-d")) {
             const op: agent.Action = if (arg[1] == 'e') .expose else .remove;
             if (action != .public and action != op) return error.InvalidArgument;
             action = op;
-        } else if (mem.eql(u8, arg, "-C")) {
-            comment = args_it.next() orelse return error.MissingComment;
-            if (mem.findAny(u8, comment, "\r\n") != null) return error.InvalidComment;
         } else if (Algo.parse(arg)) |parsed| {
             algo = parsed;
         } else if (arg.len > 0 and arg[0] != '-') {
+            state = .names;
             names.add(arg);
         } else {
             return error.InvalidArgument;
         }
-    } else if (!has_args and has_posix) {
+    } else if (state == .host) {
+        return error.MissingHost;
+    } else if (state == .start and has_posix) {
         return agent.run(init, &args_it);
     }
-    if (!has_args and !has_posix and try std.Io.File.stdin().isTty(io)) {
+    if (state == .start and !has_posix and try std.Io.File.stdin().isTty(io)) {
         try printUsage(io);
         return 0;
     }
@@ -443,6 +446,7 @@ pub fn main(init: std.process.Init) !u8 {
 
 test {
     _ = input;
+    _ = host;
     if (has_posix) _ = agent;
 }
 

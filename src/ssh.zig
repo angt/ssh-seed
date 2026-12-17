@@ -8,6 +8,11 @@ const P384 = crypto.sign.ecdsa.EcdsaP384Sha384;
 const ML44 = crypto.sign.mldsa.MLDSA44;
 const ML87 = crypto.sign.mldsa.MLDSA87;
 
+/// Encode a pointer to a fixed-size byte array as an SSH string.
+pub fn field(text: anytype) [4 + text.len]u8 {
+    return mem.toBytes(mem.nativeToBig(u32, text.len)) ++ text.*;
+}
+
 pub const Packet = struct {
     bytes: []const u8,
 
@@ -102,12 +107,14 @@ fn verifyEc(comptime Ec: type, point: []const u8, sig: []const u8, msg: []const 
     try signature.verify(msg, pk);
 }
 
+const rsa_sizes = [_]usize{ 256, 384, 512 };
+
 fn verifyRsa(pk: *Packet, name: []const u8, sig: []const u8, msg: []const u8) !void {
     const rsa = crypto.Certificate.rsa;
     const exponent = try pk.positive();
     const modulus = try pk.positive();
     if (sig.len != modulus.len) return error.InvalidLength;
-    inline for (.{ 256, 384, 512 }) |size| {
+    inline for (rsa_sizes) |size| {
         if (modulus.len == size) {
             const public = try rsa.PublicKey.fromBytes(exponent, modulus);
             if (mem.eql(u8, name, "rsa-sha2-512"))
@@ -135,6 +142,38 @@ fn verifyHybrid(comptime algo: key.Algo, raw: []const u8, sig: []const u8, msg: 
     try ec.end();
 }
 
+pub const Fingerprint = [50]u8;
+
+pub fn fingerprint(hostkey: []const u8) Fingerprint {
+    var digest: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash(hostkey, &digest, .{});
+    var encoded: [43]u8 = undefined;
+    _ = std.base64.standard_no_pad.Encoder.encode(&encoded, &digest);
+    return "SHA256:".* ++ encoded;
+}
+
+// Algorithms supported by verifyHost, in discovery preference order.
+pub const host_keys: []const []const u8 = &.{
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
+};
+
+pub fn checkHostKey(blob: []const u8, algorithm: []const u8) !void {
+    var pk: Packet = .{ .bytes = blob };
+    if (mem.startsWith(u8, algorithm, "rsa-sha2-")) {
+        try pk.expect("ssh-rsa");
+        _ = try pk.positive(); // exponent
+        const n = try pk.positive();
+        if (mem.findScalar(usize, &rsa_sizes, n.len) == null) return error.UnsupportedAlgorithm;
+        try pk.end();
+    } else try pk.expect(algorithm);
+}
+
 pub fn verifyHost(hostkey: []const u8, signature: []const u8, session: []const u8) !void {
     var pk: Packet = .{ .bytes = hostkey };
     var sig: Packet = .{ .bytes = signature };
@@ -160,4 +199,11 @@ pub fn verifyHost(hostkey: []const u8, signature: []const u8, session: []const u
         try verifyHybrid(.mldsa87_p384, try pk.string(), raw, session);
     } else return error.UnsupportedAlgorithm;
     try pk.end();
+}
+
+test "discovery rejects mismatched host keys and unsupported RSA sizes" {
+    const t = std.testing;
+    const pk = field("ssh-rsa") ++ field("\x01\x00\x01") ++ field("short");
+    try t.expectError(error.UnexpectedField, checkHostKey(&pk, "ssh-ed25519"));
+    try t.expectError(error.UnsupportedAlgorithm, checkHostKey(&pk, "rsa-sha2-512"));
 }

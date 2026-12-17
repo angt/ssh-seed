@@ -172,7 +172,7 @@ const Agent = struct {
         var next: [16384]u8 = undefined;
         var p = try receive(r, &first);
         var binding: ?Binding = null;
-        var fingerprint: ?Fingerprint = null;
+        var fingerprint: ?ssh.Fingerprint = null;
         if (p.bytes[0] == 27) {
             _ = try p.byte();
             const ext = try p.string();
@@ -336,7 +336,7 @@ pub fn requestKey(init: std.process.Init, algo: key.Algo, name_hash: *const [32]
     return blob;
 }
 
-fn verifyBinding(bind: *Packet) !struct { Binding, ?Fingerprint } {
+fn verifyBinding(bind: *Packet) !struct { Binding, ?ssh.Fingerprint } {
     const hostkey = try bind.string();
     const session = try bind.string();
     const proof = try bind.string();
@@ -349,17 +349,7 @@ fn verifyBinding(bind: *Packet) !struct { Binding, ?Fingerprint } {
         error.UnsupportedAlgorithm => return .{ b, null },
         else => return err,
     };
-    return .{ b, hostFingerprint(hostkey) };
-}
-
-const Fingerprint = [50]u8;
-
-fn hostFingerprint(hostkey: []const u8) Fingerprint {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(hostkey, &digest, .{});
-    var encoded: [43]u8 = undefined;
-    _ = std.base64.standard_no_pad.Encoder.encode(&encoded, &digest);
-    return "SHA256:".* ++ encoded;
+    return .{ b, ssh.fingerprint(hostkey) };
 }
 
 fn checkAuth(data: []const u8, session: []const u8, hostkey: []const u8, algo: []const u8, requested: []const u8) !void {
@@ -464,35 +454,6 @@ fn socketPath(init: std.process.Init, buf: *SocketPath) ![:0]const u8 {
         return error.NameTooLong;
 }
 
-pub fn getFingerprint(init: std.process.Init, host: []const u8) !Fingerprint {
-    const len = @sizeOf(Fingerprint);
-    childSignals();
-    const result = try std.process.run(init.arena.allocator(), init.io, .{
-        .argv = &.{
-            "ssh",
-            "-qT",
-            "-Snone",
-            "-oBatchMode=yes",
-            "-oFingerprintHash=sha256",
-            "-oNoHostAuthenticationForLocalhost=no",
-            "-oVerifyHostKeyDNS=no",
-            "-oStrictHostKeyChecking=yes",
-            "-oPreferredAuthentications=none",
-            "-oIdentityAgent=none",
-            "-oKnownHostsCommand=/bin/sh -c 'case $0 in SHA256:*) printf %%s \"$0\" >&2; exit 1;; esac' %f",
-            "--",
-            host,
-        },
-        .stdout_limit = .limited(0),
-        .stderr_limit = .limited(len),
-    });
-    const fp = result.stderr;
-    if (fp.len != len or !mem.startsWith(u8, fp, "SHA256:")) return error.NoHostKey;
-    var digest: [32]u8 = undefined;
-    std.base64.standard_no_pad.Decoder.decode(&digest, fp["SHA256:".len..]) catch return error.NoHostKey;
-    return fp[0..len].*;
-}
-
 pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     const io = init.io;
     const env = init.environ_map;
@@ -547,9 +508,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     };
 }
 
-fn field(comptime text: []const u8) [4 + text.len]u8 {
-    return mem.toBytes(mem.nativeToBig(u32, text.len)) ++ text.*;
-}
+const field = ssh.field;
 
 test "agent randomart is stable" {
     const expected =
@@ -571,7 +530,7 @@ test "agent randomart is stable" {
 
 test "host fingerprint matches ssh-keygen -lf" {
     const pk = field("ssh-ed25519") ++ field("0123456789abcdef0123456789abcdef");
-    try std.testing.expectEqualStrings("SHA256:r0jjAatH+rPa97KMRB4yEkCq0GlcmkYyacWqmoyiTwI", &hostFingerprint(&pk));
+    try std.testing.expectEqualStrings("SHA256:r0jjAatH+rPa97KMRB4yEkCq0GlcmkYyacWqmoyiTwI", &ssh.fingerprint(&pk));
 }
 
 test "a fresh agent lists no identities and refuses forwarding" {
