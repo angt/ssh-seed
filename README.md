@@ -29,16 +29,22 @@ zig build -Doptimize=fast install -p ~/.local
 
 ### Run the agent
 
-Start the agent and enter a long, unique passphrase. Then print your
-public key for the server.
+Run `ssh-seed` to start a shell with the agent. Enter a long, unique
+passphrase, then print your public key for the server.
 
 ```sh
-ssh-seed -a
+ssh-seed
 ssh-seed p384 "$(ssh-seed -f user@example.org)"
 ```
 
 Add the public key to the remote account's `authorized_keys`, then
 connect with `ssh user@example.org`.
+
+To run a single command with the agent, use `--`.
+
+```sh
+ssh-seed -- ssh user@example.org
+```
 
 `ssh-seed -f` asks SSH for the server's fingerprint. It works before you
 have login access and needs no seed. On the first connection, verify the
@@ -59,7 +65,7 @@ EOF. The following commands use an existing entry named `seed` in
 
 ```sh
 secret dump seed | ssh-seed p384 "$(ssh-seed -f user@example.org)"
-secret dump seed | ssh-seed -a
+secret dump seed | ssh-seed
 ```
 
 Input takes precedence over the agent. Inputs of 1–31 bytes are
@@ -90,7 +96,7 @@ CLI. Use `IdentitiesOnly no` for automatic selection.
 
 ### Expose a key
 
-Inside `ssh-seed -a`, `-e` prints the public key and makes it available
+Inside the agent shell, `-e` prints the public key and makes it available
 for login and signing until the agent exits.
 
 ```sh
@@ -126,7 +132,8 @@ head -c 32 /dev/urandom | secret set seed
 
 ### Print public key
 
-Names are optional. You can use several, like `my-old-server 2026
+Use `ssh-seed mldsa44-ed25519` for the default key with no name.
+You can use several names, like `my-old-server 2026
 reset`. Use the same arguments in the same order when you load the
 private key. Names are case-sensitive. Quoting the whole phrase makes it
 one name and gives a different key. Algorithm names and words starting

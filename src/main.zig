@@ -306,10 +306,13 @@ fn formatPrivateKeyPem(
 
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
-        \\Usage: ssh-seed [algo] [-s|-e|-d] [-C comment] [name]...
+        \\Usage: ssh-seed [-- command [args...]]
+        \\       ssh-seed [algo] [-s|-e|-d] [-C comment] [name]...
         \\       ssh-seed -D
-        \\       ssh-seed -a [command [args...]]
         \\       ssh-seed -f [user@]host
+        \\
+        \\With no arguments, start $SHELL with the SSH agent.
+        \\Use -- to run a command with the agent instead.
         \\
         \\Read the first 32 bytes from stdin. With empty input, public keys use
         \\the running ssh-seed agent first, then the passphrase prompt.
@@ -327,7 +330,6 @@ fn printUsage(io: std.Io) !void {
         \\  -d                 remove this key from the agent
         \\  -D                 remove all keys from the agent
         \\  -C <comment>       attach a comment to the key
-        \\  -a, --agent        run a command or $SHELL with a host-bound SSH agent
         \\  -f, --fingerprint  print the unverified server key fingerprint
         \\  -h, --help         show this help
         \\
@@ -360,7 +362,7 @@ pub fn main(init: std.process.Init) !u8 {
             try std.Io.File.stdout().writeStreamingAll(io, &(fp ++ "\n".*));
             return 0;
         }
-        if (!has_args and (mem.eql(u8, arg, "-a") or mem.eql(u8, arg, "--agent"))) {
+        if (!has_args and mem.eql(u8, arg, "--")) {
             if (!has_posix) return error.UnsupportedPlatform;
             return agent.run(init, &args_it);
         }
@@ -391,6 +393,8 @@ pub fn main(init: std.process.Init) !u8 {
         } else {
             return error.InvalidArgument;
         }
+    } else if (!has_args and has_posix) {
+        return agent.run(init, &args_it);
     }
     if (!has_args and !has_posix and try std.Io.File.stdin().isTty(io)) {
         try printUsage(io);
