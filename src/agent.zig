@@ -160,6 +160,7 @@ const Agent = struct {
         var next: [16384]u8 = undefined;
         var p = try receive(r, &first);
         var binding: ?Binding = null;
+        var fingerprint: ?Fingerprint = null;
         if (p.bytes[0] == 27) {
             _ = try p.byte();
             const ext = try p.string();
@@ -169,20 +170,18 @@ const Agent = struct {
                 return send(w, reply);
             }
             if (!mem.eql(u8, ext, "session-bind@openssh.com")) return error.UnknownExtension;
-            binding = try verifyBinding(&p);
-            try send(w, &.{6});
+            binding, fingerprint = try verifyBinding(&p);
+            try send(w, if (fingerprint != null) &.{6} else &.{28});
             p = try receive(r, &next);
             if (p.bytes[0] != 11) return error.ExpectedList;
         }
 
         var derived: [algorithms.len]Identity = undefined;
         var ids: []const Identity = &.{};
-        var fingerprint: Fingerprint = undefined;
         var buf: [8192]u8 = undefined;
-        if (binding) |b| {
-            fingerprint = hostFingerprint(b.hostkey);
+        if (fingerprint) |*fp| {
             var names: key.Names = .{};
-            names.add(&fingerprint);
+            names.add(fp);
             const hash = names.hash.finalResult();
             var seed = key.deriveSeed(&a.master, &hash);
             defer std.crypto.secureZero(u8, &seed);
@@ -195,7 +194,7 @@ const Agent = struct {
                     .algo = algo,
                     .hash = hash,
                     .blob = keys.items[start..],
-                    .comment = &fingerprint,
+                    .comment = fp,
                 };
             }
             ids = &derived;
@@ -325,15 +324,20 @@ pub fn requestKey(init: std.process.Init, algo: key.Algo, name_hash: *const [32]
     return blob;
 }
 
-fn verifyBinding(bind: *Packet) !Binding {
+fn verifyBinding(bind: *Packet) !struct { Binding, ?Fingerprint } {
     const hostkey = try bind.string();
     const session = try bind.string();
     const proof = try bind.string();
     if (try bind.byte() != 0) return error.Forwarded;
     try bind.end();
     if (session.len < 32 or session.len > 64) return error.InvalidSession;
-    try ssh.verifyHost(hostkey, proof, session);
-    return .{ .hostkey = hostkey, .session = session };
+    const b: Binding = .{ .hostkey = hostkey, .session = session };
+    // Keep checking userauth requests, but derive keys only for verified hosts.
+    ssh.verifyHost(hostkey, proof, session) catch |err| switch (err) {
+        error.UnsupportedAlgorithm => return .{ b, null },
+        else => return err,
+    };
+    return .{ b, hostFingerprint(hostkey) };
 }
 
 const Fingerprint = [50]u8;
@@ -569,6 +573,22 @@ test "a fresh agent lists no identities and refuses forwarding" {
     const bind = comptime "\x1b".* ++ field("session-bind@openssh.com") ++ field("host") ++ field("id") ++ field("proof") ++ "\x01".*;
     var forwarded = Io.Reader.fixed(&field(&bind));
     try std.testing.expectError(error.Forwarded, a.exchange(&forwarded, &w));
+}
+
+test "unsupported host algorithms leave only exposed keys available" {
+    const t = std.testing;
+    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
+    defer a.clear();
+    try a.register(.p384, @splat(2), "key");
+    const kind = comptime field("ssh-unknown");
+    const bind = comptime "\x1b".* ++ field("session-bind@openssh.com") ++ field(&(kind ++ field("host"))) ++
+        field("0123456789abcdef0123456789abcdef") ++ field(&(kind ++ field("proof"))) ++ "\x00".*;
+    var r = Io.Reader.fixed(&(field(&bind) ++ field("\x0b")));
+    var buf: [64]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try t.expectError(error.EndOfStream, a.exchange(&r, &w));
+    const list = field(&("\x0c\x00\x00\x00\x01".* ++ field("key") ++ field("")));
+    try t.expectEqualSlices(u8, &(field("\x1c") ++ list), w.buffered());
 }
 
 test "host identities come first and exposed keys appear once" {
