@@ -137,19 +137,31 @@ const Agent = struct {
         return false;
     }
 
-    // Copy the public list under the lock, then send it without the lock.
+    // Exposed keys come first so removing them falls back to the host keys.
     fn list(a: *Agent, derived: []const Identity, reply: *List) !void {
         try reply.appendSlice(a.gpa, &.{ 12, 0, 0, 0, 0 });
+        // Reserve each derived key once, even if it is also exposed.
         var count: u32 = @intCast(derived.len);
-        for (derived) |id| try id.append(a.gpa, reply);
+        var listed: [algorithms.len]bool = @splat(false);
+        var room: usize = max_reply - reply.items.len;
+        for (derived) |id| room -= id.size();
         try a.mutex.lock(a.io);
         defer a.mutex.unlock(a.io);
         var it = mem.reverseIterator(a.exposed.items);
-        while (it.next()) |id| {
-            if (Identity.find(derived, id.blob) != null) continue;
-            if (reply.items.len + id.size() > max_reply) break;
+        exposed: while (it.next()) |id| {
+            for (derived, 0..) |d, i| {
+                if (!mem.eql(u8, d.blob, id.blob)) continue;
+                try d.append(a.gpa, reply);
+                listed[i] = true;
+                continue :exposed;
+            }
+            if (id.size() > room) break;
             try id.append(a.gpa, reply);
+            room -= id.size();
             count += 1;
+        }
+        for (derived, 0..) |id, i| {
+            if (!listed[i]) try id.append(a.gpa, reply);
         }
         mem.writeInt(u32, reply.items[1..5], count, .big);
     }
@@ -591,7 +603,7 @@ test "unsupported host algorithms leave only exposed keys available" {
     try t.expectEqualSlices(u8, &(field("\x1c") ++ list), w.buffered());
 }
 
-test "host identities come first and exposed keys appear once" {
+test "exposed keys come first and each key appears once" {
     const t = std.testing;
     var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
     defer a.clear();
@@ -604,14 +616,17 @@ test "host identities come first and exposed keys appear once" {
 
     var reply: List = .empty;
     defer reply.deinit(t.allocator);
-    try a.list(a.exposed.items[0..1], &reply);
+    const host: Identity = .{ .algo = .p384, .hash = @splat(16), .blob = "host" };
+    try a.list(&.{ host, a.exposed.items[15] }, &reply);
     var p: Packet = .{ .bytes = reply.items };
     try t.expectEqual(12, try p.byte());
-    try t.expectEqual(16, try p.int());
+    try t.expectEqual(17, try p.int());
     for (0..16) |i| {
-        try t.expectEqualSlices(u8, a.exposed.items[if (i == 0) 0 else 16 - i].blob, try p.string());
+        try p.expect(a.exposed.items[15 - i].blob);
         try p.expect("");
     }
+    try p.expect("host");
+    try p.expect("");
     try p.end();
 }
 

@@ -50,9 +50,7 @@ pub fn appendSshBytes(list: *std.ArrayList(u8), bytes: []const u8) !void {
 }
 
 pub fn appendSshMpint(list: *std.ArrayList(u8), bytes: []const u8) !void {
-    var start: usize = 0;
-    while (start < bytes.len and bytes[start] == 0) : (start += 1) {}
-    const trimmed = bytes[start..];
+    const trimmed = mem.trimStart(u8, bytes, "\x00");
     if (trimmed.len == 0) {
         try appendU32BE(list, 0);
         return;
@@ -270,10 +268,7 @@ fn formatPrivateKeyPem(
     try appendSshBytes(&priv_sec, comment);
 
     const pad_len = (8 - (priv_sec.items.len % 8)) % 8;
-    var pad_i: u8 = 1;
-    while (pad_i <= pad_len) : (pad_i += 1) {
-        try priv_sec.appendBounded(pad_i);
-    }
+    for (1..pad_len + 1) |i| try priv_sec.appendBounded(@intCast(i));
 
     var raw_buf: [6400]u8 = undefined;
     defer std.crypto.secureZero(u8, &raw_buf);

@@ -105,8 +105,9 @@ ssh-add -L
 ssh-keygen -Y sign -U -f work.pub -n file README.md
 ```
 
-The agent lists the server-specific keys first, then exposed keys
-(newest first). SSH may offer any exposed key to any server, including
+The agent lists exposed keys first (newest first), then the server-specific
+keys. Remove exposed keys with `-d` to fall back to the server-specific
+keys. SSH may offer any exposed key to any server, including
 keys used for Git. Anyone with socket access can expose keys and ask the
 agent to sign arbitrary data.
 
