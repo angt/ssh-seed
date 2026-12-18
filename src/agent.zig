@@ -12,8 +12,13 @@ pub const Action = enum {
     public,
     last,
     expose,
+    sign,
     remove,
     clear,
+
+    pub fn registers(action: Action) bool {
+        return action == .expose or action == .sign;
+    }
 
     fn extension(action: Action) []const u8 {
         return switch (action) {
@@ -25,15 +30,18 @@ pub const Action = enum {
 const max_reply = 256 * 1024; // OpenSSH MAX_AGENT_REPLY_LEN
 const Binding = struct { hostkey: []const u8, session: []const u8 };
 
+const Use = enum { login, sign };
+
 const Identity = struct {
     algo: key.Algo,
     hash: [32]u8,
     blob: []const u8,
     comment: []const u8 = "",
+    use: Use = .login,
 
-    fn find(ids: []const Identity, blob: []const u8) ?struct { key.Algo, [32]u8 } {
+    fn find(ids: []const Identity, blob: []const u8) ?struct { key.Algo, [32]u8, Use } {
         for (ids) |id| {
-            if (mem.eql(u8, id.blob, blob)) return .{ id.algo, id.hash };
+            if (mem.eql(u8, id.blob, blob)) return .{ id.algo, id.hash, id.use };
         }
         return null;
     }
@@ -94,12 +102,15 @@ const Agent = struct {
         };
     }
 
-    fn register(a: *Agent, algo: key.Algo, hash: [32]u8, blob: []const u8) !void {
+    fn register(a: *Agent, use: Use, algo: key.Algo, hash: [32]u8, blob: []const u8) !void {
         try a.mutex.lock(a.io);
         defer a.mutex.unlock(a.io);
         var size: usize = 5 + 8 + blob.len;
         for (a.exposed.items) |id| {
-            if (mem.eql(u8, id.blob, blob)) return;
+            if (mem.eql(u8, id.blob, blob)) {
+                if (id.use != use) return error.ConflictingUse;
+                return;
+            }
             size += id.size();
         }
         if (size > max_reply) return error.AgentFull;
@@ -108,6 +119,7 @@ const Agent = struct {
             .algo = algo,
             .hash = hash,
             .blob = try a.gpa.dupe(u8, blob),
+            .use = use,
         });
     }
 
@@ -140,7 +152,7 @@ const Agent = struct {
     }
 
     // Exposed keys come first so removing them falls back to the host keys.
-    fn list(a: *Agent, derived: []const Identity, reply: *List) !void {
+    fn list(a: *Agent, use: Use, derived: []const Identity, reply: *List) !void {
         try reply.appendSlice(a.gpa, &.{ 12, 0, 0, 0, 0 });
         // Reserve each derived key once, even if it is also exposed.
         var count: u32 = @intCast(derived.len);
@@ -153,11 +165,12 @@ const Agent = struct {
         exposed: while (it.next()) |id| {
             for (derived, 0..) |d, i| {
                 if (!mem.eql(u8, d.blob, id.blob)) continue;
-                try d.append(a.gpa, reply);
+                // An explicit signing restriction also applies to a matching host identity.
+                if (id.use == .sign) count -= 1 else try d.append(a.gpa, reply);
                 listed[i] = true;
                 continue :exposed;
             }
-            if (id.size() > room) break;
+            if (id.use != use or id.size() > room) continue;
             try id.append(a.gpa, reply);
             room -= id.size();
             count += 1;
@@ -174,7 +187,7 @@ const Agent = struct {
         var next: [16384]u8 = undefined;
         var p = try receive(r, &first);
         var binding: ?Binding = null;
-        var fingerprint: ?ssh.Fingerprint = null;
+        var fingerprint: ssh.Fingerprint = undefined;
         var derived: [algorithms.len]Identity = undefined;
         var ids: []const Identity = &.{};
         var buf: [8192]u8 = undefined;
@@ -187,47 +200,43 @@ const Agent = struct {
                 return send(w, reply);
             }
             if (!mem.eql(u8, ext, "session-bind@openssh.com")) return error.UnknownExtension;
-            binding, fingerprint = try verifyBinding(&p);
-            if (fingerprint) |*fp| {
-                var names: key.Names = .{};
-                names.add(fp);
-                const hash = names.hash.finalResult();
-                try a.mutex.lock(a.io);
-                a.last_hash = hash;
-                a.mutex.unlock(a.io);
+            const b = try verifyBinding(&p);
+            binding = b;
+            fingerprint = ssh.fingerprint(b.hostkey);
+            var names: key.Names = .{};
+            names.add(&fingerprint);
+            const hash = names.hash.finalResult();
+            try a.mutex.lock(a.io);
+            a.last_hash = hash;
+            a.mutex.unlock(a.io);
 
-                var seed = key.deriveSeed(&a.master, &hash);
-                defer std.crypto.secureZero(u8, &seed);
+            var seed = key.deriveSeed(&a.master, &hash);
+            defer std.crypto.secureZero(u8, &seed);
 
-                var keys: List = .initBuffer(&buf);
-                for (algorithms, &derived) |algo, *id| {
-                    const start = keys.items.len;
-                    try key.buildKeyBlobs(a.io, algo, seed, &keys, .public);
-                    id.* = .{
-                        .algo = algo,
-                        .hash = hash,
-                        .blob = keys.items[start..],
-                        .comment = fp,
-                    };
-                }
-                ids = &derived;
+            var keys: List = .initBuffer(&buf);
+            for (algorithms, &derived) |algo, *id| {
+                const start = keys.items.len;
+                try key.buildKeyBlobs(a.io, algo, seed, &keys, .public);
+                id.* = .{
+                    .algo = algo,
+                    .hash = hash,
+                    .blob = keys.items[start..],
+                    .comment = &fingerprint,
+                };
             }
-            try send(w, if (fingerprint != null) &.{6} else &.{28});
+            ids = &derived;
+            try send(w, &.{6});
             p = try receive(r, &next);
             if (p.bytes[0] != 11) return error.ExpectedList;
         }
 
         while (true) {
             switch (try p.byte()) {
-                9 => { // ssh-add -D also clears SSH1 keys. We have none.
-                    try p.end();
-                    try send(w, &.{6});
-                },
                 11 => {
                     try p.end();
                     var reply: List = .empty;
                     defer reply.deinit(a.gpa);
-                    try a.list(ids, &reply);
+                    try a.list(if (binding != null) .login else .sign, ids, &reply);
                     try send(w, reply.items);
                 },
                 13 => try a.sign(w, &p, ids, binding),
@@ -238,7 +247,7 @@ const Agent = struct {
                     const ok = if (blob) |b| try a.remove(.{ .blob = b }) else try a.remove(.all);
                     try send(w, if (ok) &.{6} else &.{5});
                 },
-                else => return error.UnexpectedRequest,
+                else => return send(w, &.{5}),
             }
             p = try receive(r, &next);
         }
@@ -250,14 +259,20 @@ const Agent = struct {
         if (try p.int() != 0) return error.InvalidFlags;
         try p.end();
         // A client may have listed the key before it was removed.
-        const found = Identity.find(ids, requested) orelse lookup: {
+        const found = lookup: {
             try a.mutex.lock(a.io);
             defer a.mutex.unlock(a.io);
             break :lookup Identity.find(a.exposed.items, requested);
         };
-        const algo, const hash = found orelse return send(w, &.{5});
+        const algo, const hash, const use = found orelse Identity.find(ids, requested) orelse return send(w, &.{5});
         const name = algo.sshName();
-        if (binding) |b| try checkAuth(data, b.session, b.hostkey, name, requested);
+        if (binding) |b| {
+            if (use != .login) return send(w, &.{5});
+            checkAuth(data, b, name, requested) catch return send(w, &.{5});
+        } else {
+            if (use != .sign) return send(w, &.{5});
+            checkSshSig(data) catch return send(w, &.{5});
+        }
 
         var seed = key.deriveSeed(&a.master, &hash);
         defer std.crypto.secureZero(u8, &seed);
@@ -296,12 +311,12 @@ const Agent = struct {
             if (!try a.remove(.{ .named = .{ .algo = algo, .hash = hash } })) return error.UnknownIdentity;
             return reply.items;
         }
-        if (action == .expose and algo == .rsa4096) return error.UnsupportedAlgorithm;
+        if (action.registers() and algo == .rsa4096) return error.UnsupportedAlgorithm;
         var seed = key.deriveSeed(&a.master, &hash);
         defer std.crypto.secureZero(u8, &seed);
         const start = reply.items.len;
         try key.buildKeyBlobs(a.io, algo, seed, &reply, .public);
-        if (action == .expose) try a.register(algo, hash, reply.items[start..]);
+        if (action.registers()) try a.register(if (action == .sign) .sign else .login, algo, hash, reply.items[start..]);
         return reply.items;
     }
 };
@@ -349,25 +364,34 @@ pub fn requestKey(init: std.process.Init, algo: key.Algo, name_hash: *const [32]
     return blob;
 }
 
-fn verifyBinding(bind: *Packet) !struct { Binding, ?ssh.Fingerprint } {
+fn verifyBinding(bind: *Packet) !Binding {
     const hostkey = try bind.string();
     const session = try bind.string();
     const proof = try bind.string();
     if (try bind.byte() != 0) return error.Forwarded;
     try bind.end();
     if (session.len < 32 or session.len > 64) return error.InvalidSession;
-    const b: Binding = .{ .hostkey = hostkey, .session = session };
-    // Keep checking userauth requests, but derive keys only for verified hosts.
-    ssh.verifyHost(hostkey, proof, session) catch |err| switch (err) {
-        error.UnsupportedAlgorithm => return .{ b, null },
-        else => return err,
-    };
-    return .{ b, ssh.fingerprint(hostkey) };
+    try ssh.verifyHost(hostkey, proof, session);
+    return .{ .hostkey = hostkey, .session = session };
 }
 
-fn checkAuth(data: []const u8, session: []const u8, hostkey: []const u8, algo: []const u8, requested: []const u8) !void {
+fn checkSshSig(data: []const u8) !void {
+    var p: Packet = .{ .bytes = mem.cutPrefix(u8, data, "SSHSIG") orelse return error.InvalidSignature };
+    if ((try p.string()).len == 0) return error.MissingNamespace;
+    _ = try p.string(); // reserved
+    const hash = try p.string();
+    const expected: []const u8 = switch ((try p.string()).len) {
+        32 => "sha256",
+        64 => "sha512",
+        else => return error.InvalidLength,
+    };
+    if (!mem.eql(u8, hash, expected)) return error.InvalidHash;
+    try p.end();
+}
+
+fn checkAuth(data: []const u8, binding: Binding, algo: []const u8, requested: []const u8) !void {
     var p: Packet = .{ .bytes = data };
-    try p.expect(session);
+    try p.expect(binding.session);
     if (try p.byte() != 50) return error.ExpectedUserAuth;
     if ((try p.string()).len == 0) return error.MissingUsername;
     try p.expect("ssh-connection");
@@ -377,7 +401,7 @@ fn checkAuth(data: []const u8, session: []const u8, hostkey: []const u8, algo: [
     if (try p.byte() != 1) return error.MissingSignature;
     try p.expect(algo);
     try p.expect(requested);
-    if (bound) try p.expect(hostkey);
+    if (bound) try p.expect(binding.hostkey);
     try p.end();
 }
 
@@ -561,20 +585,21 @@ test "a fresh agent lists no identities and refuses forwarding" {
     try std.testing.expectError(error.Forwarded, a.exchange(&forwarded, &w));
 }
 
-test "unsupported host algorithms leave only exposed keys available" {
+test "unsupported host keys cannot access either set of identities" {
     const t = std.testing;
     var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
     defer a.clear();
-    try a.register(.p384, @splat(2), "key");
+    try a.register(.login, .p384, @splat(2), "key");
+    try a.register(.sign, .p384, @splat(3), "signing");
     const kind = comptime field("ssh-unknown");
     const bind = comptime "\x1b".* ++ field("session-bind@openssh.com") ++ field(&(kind ++ field("host"))) ++
         field("0123456789abcdef0123456789abcdef") ++ field(&(kind ++ field("proof"))) ++ "\x00".*;
     var r = Io.Reader.fixed(&(field(&bind) ++ field("\x0b")));
     var buf: [64]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    try t.expectError(error.EndOfStream, a.exchange(&r, &w));
-    const list = field(&("\x0c\x00\x00\x00\x01".* ++ field("key") ++ field("")));
-    try t.expectEqualSlices(u8, &(field("\x1c") ++ list), w.buffered());
+    try t.expectError(error.UnsupportedAlgorithm, a.exchange(&r, &w));
+    try t.expectEqual(0, w.buffered().len);
+    try t.expect(a.last_hash == null);
 }
 
 test "exposed keys come first and each key appears once" {
@@ -583,15 +608,16 @@ test "exposed keys come first and each key appears once" {
     defer a.clear();
     for (0..16) |i| {
         const hash: [32]u8 = @splat(@intCast(i));
-        try a.register(.p384, hash, &hash);
-        try a.register(.p384, hash, &hash);
+        try a.register(.login, .p384, hash, &hash);
+        try a.register(.login, .p384, hash, &hash);
     }
     try t.expectEqual(16, a.exposed.items.len);
 
     var reply: List = .empty;
     defer reply.deinit(t.allocator);
+    try a.register(.sign, .p384, @splat(17), "signing");
     const host: Identity = .{ .algo = .p384, .hash = @splat(16), .blob = "host" };
-    try a.list(&.{ host, a.exposed.items[15] }, &reply);
+    try a.list(.login, &.{ host, a.exposed.items[15] }, &reply);
     var p: Packet = .{ .bytes = reply.items };
     try t.expectEqual(12, try p.byte());
     try t.expectEqual(17, try p.int());
@@ -604,15 +630,75 @@ test "exposed keys come first and each key appears once" {
     try p.end();
 }
 
-test "removal takes effect on an open connection" {
+test "signing keys stay out of login even if also derived for the host" {
     const t = std.testing;
     var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
     defer a.clear();
-    try a.register(.p384, @splat(2), "key");
+    const host: Identity = .{ .algo = .p384, .hash = @splat(2), .blob = "key" };
+    try a.register(.sign, host.algo, host.hash, host.blob);
+    try a.register(.sign, host.algo, host.hash, host.blob);
+    try t.expectEqual(1, a.exposed.items.len);
+    try t.expectError(error.ConflictingUse, a.register(.login, host.algo, host.hash, host.blob));
+
+    var reply: List = .empty;
+    defer reply.deinit(t.allocator);
+    try a.list(.login, &.{host}, &reply);
+    try t.expectEqualSlices(u8, "\x0c\x00\x00\x00\x00", reply.items);
+    const binding: Binding = .{ .session = "id", .hostkey = "host" };
+    const auth = field("id") ++ "\x32".* ++ field("user") ++ field("ssh-connection") ++
+        field("publickey") ++ "\x01".* ++ field("ecdsa-sha2-nistp384") ++ field("key");
+    const request = field("key") ++ field(&auth) ++ field("");
+    var p: Packet = .{ .bytes = &request };
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try a.sign(&w, &p, &.{host}, binding);
+    try t.expectEqualSlices(u8, &field("\x05"), w.buffered());
+}
+
+test "login requires session binding and SSHSIG requires an unbound connection" {
+    const t = std.testing;
+    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
+    defer a.clear();
+    const b: Binding = .{ .session = "0123456789abcdef0123456789abcdef", .hostkey = "host" };
+    const auth = comptime field(b.session) ++ "\x32".* ++ field("user") ++ field("ssh-connection") ++
+        field("publickey") ++ "\x01".* ++ field("ecdsa-sha2-nistp384") ++ field("key");
+    const header = "SSHSIG".* ++ field("git") ++ field("") ++ field("sha512");
+    const digest: [32]u8 = @splat(0);
+    const sig = header ++ field(&(digest ++ digest));
+    try checkSshSig(&("SSHSIG".* ++ field("file") ++ field("") ++ field("sha256") ++ field(&digest)));
+    try t.expectError(error.InvalidLength, checkSshSig(&(header ++ field("short"))));
+    try t.expectError(error.InvalidHash, checkSshSig(&(header ++ field(&digest))));
+    try t.expectError(error.MissingNamespace, checkSshSig(&("SSHSIG".* ++ field(""))));
+    try t.expectError(error.TrailingData, checkSshSig(&(sig ++ "x".*)));
+
+    for ([_]Use{ .login, .sign }) |use| {
+        try a.register(use, .p384, @splat(2), "key");
+        inline for (.{ auth, sig, "raw".* }, 0..) |data, i| {
+            const request = field("key") ++ field(&data) ++ field("");
+            for ([_]?Binding{ b, null }) |binding| {
+                var p: Packet = .{ .bytes = &request };
+                var buf: [256]u8 = undefined;
+                var w = Io.Writer.fixed(&buf);
+                try a.sign(&w, &p, &.{}, binding);
+                const ok = if (binding != null) use == .login and i == 0 else use == .sign and i == 1;
+                try t.expectEqual(@as(u8, if (ok) 14 else 5), w.buffered()[4]);
+            }
+        }
+        try t.expect(try a.remove(.{ .named = .{ .algo = .p384, .hash = @splat(2) } }));
+    }
+}
+
+test "unbound connections see only signing keys and respect removal" {
+    const t = std.testing;
+    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
+    defer a.clear();
+    try a.register(.login, .p384, @splat(1), "login");
+    try a.register(.sign, .p384, @splat(2), "key");
 
     const list = field("\x0b");
     const remove = field(&("\x12".* ++ field("key")));
-    const sign = field(&("\x0d".* ++ field("key") ++ field("data") ++ field("")));
+    const sig = "SSHSIG".* ++ field("git") ++ field("") ++ field("sha256") ++ field(&@as([32]u8, @splat(0)));
+    const sign = field(&("\x0d".* ++ field("key") ++ field(&sig) ++ field("")));
     var r = Io.Reader.fixed(&(list ++ remove ++ remove ++ sign ++ list));
     var buf: [128]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
@@ -626,7 +712,7 @@ test "clear rejects trailing data and succeeds on an empty agent" {
     const t = std.testing;
     var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
     defer a.clear();
-    try a.register(.p384, @splat(2), "key");
+    try a.register(.login, .p384, @splat(2), "key");
     var buf: [32]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     var r = Io.Reader.fixed(&field("\x13x"));
@@ -692,17 +778,18 @@ test "public lookup returns one key and rejects trailing data" {
 }
 
 test "sign only authentication for this session, host and offered key" {
+    const binding: Binding = .{ .session = "id", .hostkey = "host" };
     const auth = field("id") ++ "\x32".* ++ field("user") ++ field("ssh-connection");
     const signed = "\x01".* ++ field("algo") ++ field("key");
     const plain = auth ++ field("publickey") ++ signed;
     const bound = auth ++ field("publickey-hostbound-v00@openssh.com") ++ signed ++ field("host");
-    try checkAuth(&plain, "id", "host", "algo", "key");
-    try checkAuth(&bound, "id", "host", "algo", "key");
-    try std.testing.expectError(error.UnexpectedField, checkAuth(&bound, "other", "host", "algo", "key"));
-    try std.testing.expectError(error.UnexpectedField, checkAuth(&bound, "id", "other", "algo", "key"));
-    try std.testing.expectError(error.UnexpectedField, checkAuth(&plain, "id", "host", "algo", "other"));
-    try std.testing.expectError(error.TrailingData, checkAuth(&(plain ++ field("extra")), "id", "host", "algo", "key"));
-    try std.testing.expectError(error.InvalidMethod, checkAuth(&(auth ++ field("other")), "id", "host", "algo", "key"));
+    try checkAuth(&plain, binding, "algo", "key");
+    try checkAuth(&bound, binding, "algo", "key");
+    try std.testing.expectError(error.UnexpectedField, checkAuth(&bound, .{ .session = "other", .hostkey = "host" }, "algo", "key"));
+    try std.testing.expectError(error.UnexpectedField, checkAuth(&bound, .{ .session = "id", .hostkey = "other" }, "algo", "key"));
+    try std.testing.expectError(error.UnexpectedField, checkAuth(&plain, binding, "algo", "other"));
+    try std.testing.expectError(error.TrailingData, checkAuth(&(plain ++ field("extra")), binding, "algo", "key"));
+    try std.testing.expectError(error.InvalidMethod, checkAuth(&(auth ++ field("other")), binding, "algo", "key"));
 }
 
 test "each offered algorithm signs and verifies the exact session" {

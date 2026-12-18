@@ -1,7 +1,9 @@
 # ssh-seed
 
 Generate deterministic SSH keys from a passphrase or a 32-byte seed.
-The built-in agent and passphrase prompt use POSIX APIs.
+The built-in agent and passphrase prompt use POSIX APIs. Agent login
+requires a client that sends `session-bind@openssh.com` (OpenSSH 8.9+)
+and a host key the agent can verify.
 
 ## Supported keys
 
@@ -73,7 +75,7 @@ agent. Inputs of 1–31 bytes are rejected. With a terminal or empty
 stdin, public key requests first try the agent at `SSH_AUTH_SOCK`. If
 unavailable, `ssh-seed` prompts on `/dev/tty`. Starting an agent and
 exporting a private key (`-s`) always require a seed or passphrase. Use
-`-e` with the running agent and no seed on stdin.
+`-e` and `-S` with the running agent and no seed on stdin.
 
 ### Passphrase recovery
 
@@ -96,31 +98,41 @@ CLI. Use `IdentitiesOnly no` for automatic selection.
 
 ### Expose a key
 
-Inside the agent shell, `-e` prints the public key and makes it available
-for login and signing until the agent exits.
+In the agent shell, use `-e` for SSH login or `-S` for signing files,
+commits and tags. Both print the public key.
 
 ```sh
-ssh-seed -e p384 work > work.pub
-ssh-add -L
+ssh-seed p384 -e work/login
+ssh-seed p384 -S work/sign > work.pub
 ssh-keygen -Y sign -U -f work.pub -n file README.md
 ```
 
-The agent lists exposed keys first (newest first), then the server-specific
-keys. Remove exposed keys with `-d` to fall back to the server-specific
-keys. SSH may offer any exposed key to any server, including
-keys used for Git. Anyone with socket access can expose keys and ask the
-agent to sign arbitrary data.
+After verifying the SSH session binding, the agent offers `-e` keys
+(newest first), then server-specific keys. These keys can only sign
+login requests for that session. An invalid or unsupported host key
+ends the agent connection.
+
+Unbound clients such as `ssh-keygen` and `ssh-add -L` only see `-S`
+keys. They can only request OpenSSH SSHSIG signatures. An older SSH
+client may see these public keys, but cannot use them to log in.
+
+Use distinct names for login and signing. The flag controls how the
+agent uses the key. It does not change the key itself. To change roles,
+remove the key first with `ssh-seed p384 -d work/sign`. Use `-D` to
+remove all exposed keys. Anyone with socket access can remove and
+register keys.
 
 ### Sign Git commits and tags
 
-Leave `user.signingkey` unset to let Git expose the key automatically. A
-different seed signs with a different key.
+Leave `user.signingkey` unset. Git runs the command below each time it
+needs the signing key. If you previously used `-e` here, switch to `-S`
+and keep the same algorithm and name to preserve the public key.
 
 ```ini
 [gpg]
     format = ssh
 [gpg "ssh"]
-    defaultKeyCommand = sh -c 'printf key:: && ssh-seed -e p384 github/sign'
+    defaultKeyCommand = sh -c 'printf key:: && ssh-seed -S p384 github/sign'
 [commit]
     gpgsign = true
 ```

@@ -302,7 +302,7 @@ fn formatPrivateKeyPem(
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io,
         \\Usage: ssh-seed [-- command [args...]]
-        \\       ssh-seed [algo] [-s|-e|-d] [-C comment] [name]...
+        \\       ssh-seed [algo] [-s|-e|-S|-d] [-C comment] [name]...
         \\       ssh-seed [algo] -x [-C comment]
         \\       ssh-seed -D
         \\
@@ -321,7 +321,8 @@ fn printUsage(io: std.Io) !void {
         \\
         \\Options:
         \\  -s               print the private key instead of the public key
-        \\  -e               expose this key in the agent and print it
+        \\  -e               expose for SSH login and print the public key
+        \\  -S               expose for SSH signatures and print the public key
         \\  -d               remove this key from the agent
         \\  -x               print your public key for the last host
         \\  -D               remove all exposed keys from the agent
@@ -371,13 +372,15 @@ pub fn main(init: std.process.Init) !u8 {
             return error.InvalidArgument;
         } else if (mem.eql(u8, arg, "-s")) {
             want_private = true;
-        } else if (mem.eql(u8, arg, "-x")) {
-            if (state == .names or action != .public) return error.InvalidArgument;
-            action = .last;
-        } else if (mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "-d")) {
-            const op: agent.Action = if (arg[1] == 'e') .expose else .remove;
-            if (action != .public and action != op) return error.InvalidArgument;
-            action = op;
+        } else if (arg.len == 2 and arg[0] == '-') {
+            if (action != .public) return error.InvalidArgument;
+            action = switch (arg[1]) {
+                'e' => .expose,
+                'S' => .sign,
+                'd' => .remove,
+                'x' => if (state == .names) return error.InvalidArgument else .last,
+                else => return error.InvalidArgument,
+            };
         } else if (Algo.parse(arg)) |parsed| {
             algo = parsed;
         } else if (arg.len > 0 and arg[0] != '-') {
@@ -395,7 +398,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (action != .public and want_private) return error.InvalidArgument;
-    if ((action == .expose or action == .remove) and algo == .rsa4096) return error.UnsupportedAlgorithm;
+    if ((action.registers() or action == .remove) and algo == .rsa4096) return error.UnsupportedAlgorithm;
     const name_hash = names.hash.finalResult();
     const removing = action == .remove or action == .clear;
     var master_seed: [32]u8 = undefined;
@@ -403,7 +406,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stdout = std.Io.File.stdout();
     var out_buf: [pub_line_buf_size]u8 = undefined;
     const from_stdin = !removing and action != .last and try input.readStdin(io, &master_seed);
-    if (action == .expose and from_stdin) return error.InvalidArgument;
+    if (action.registers() and from_stdin) return error.InvalidArgument;
     if (!from_stdin and has_posix and !want_private) {
         var buf: [3072]u8 = undefined;
         if (try agent.requestKey(init, algo, &name_hash, action, &buf)) |blob| {
