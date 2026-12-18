@@ -1,9 +1,9 @@
 # ssh-seed
 
 Generate deterministic SSH keys from a passphrase or a 32-byte seed.
-The built-in agent and passphrase prompt use POSIX APIs. Agent login
-requires a client that sends `session-bind@openssh.com` (OpenSSH 8.9+)
-and a host key the agent can verify.
+The built-in agent runs on Linux (with `/proc`) and macOS. Login requires
+a client that sends `session-bind@openssh.com` (OpenSSH 8.9+) and a host
+key the agent can verify.
 
 ## Supported keys
 
@@ -55,9 +55,16 @@ ssh-seed -- ssh user@example.org
 
 The agent keeps the seed in memory for the lifetime of the command or
 shell. It creates a temporary socket and sets `SSH_AUTH_SOCK` for the
-child. Other processes running as you can also use the socket. The child
-reads from the controlling terminal, or from `/dev/null` for a headless
-command.
+child. The child reads from the controlling terminal, or from `/dev/null`
+for a headless command.
+
+For each connection, the agent checks that the process runs as you and
+is the shell or command it started, or one of its descendants. Copying
+`SSH_AUTH_SOCK` into another terminal or an existing tmux server won't
+grant access. The agent rejects connections if it can't verify ancestry.
+
+Only run trusted programs in the agent shell. An allowed process can
+share its connection, and process IDs can be reused.
 
 ### Pipe a binary seed
 

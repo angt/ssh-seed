@@ -2,6 +2,7 @@ const std = @import("std");
 const key = @import("main.zig");
 const ssh = @import("ssh.zig");
 const input = @import("seed.zig");
+const peer = @import("peer.zig");
 const Io = std.Io;
 const mem = std.mem;
 const Packet = ssh.Packet;
@@ -66,7 +67,7 @@ const Agent = struct {
     exposed: std.ArrayList(Identity) = .empty,
     clients: std.atomic.Value(u32) = .init(0),
 
-    fn listen(a: *Agent, server: *Io.net.Server) void {
+    fn listen(a: *Agent, server: *Io.net.Server, child: std.posix.pid_t) void {
         var group: Io.Group = .init;
         defer group.cancel(a.io);
         while (true) {
@@ -79,16 +80,17 @@ const Agent = struct {
                 },
             };
             if (a.clients.fetchAdd(1, .monotonic) < 32) {
-                if (group.concurrent(a.io, client, .{ a, stream })) |_| continue else |_| {}
+                if (group.concurrent(a.io, client, .{ a, stream, child })) |_| continue else |_| {}
             }
             _ = a.clients.fetchSub(1, .monotonic);
             stream.close(a.io);
         }
     }
 
-    fn client(a: *Agent, stream: Io.net.Stream) void {
+    fn client(a: *Agent, stream: Io.net.Stream, child: std.posix.pid_t) void {
         defer _ = a.clients.fetchSub(1, .monotonic);
         defer stream.close(a.io);
+        if (!peer.allowed(a.io, stream.socket.handle, child)) return;
         var rb: [1024]u8 = undefined;
         var reader = stream.reader(a.io, &rb);
         var wb: [4096]u8 = undefined;
@@ -493,6 +495,7 @@ fn socketPath(init: std.process.Init, buf: *SocketPath) ![:0]const u8 {
 
 pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     const io = init.io;
+    try peer.check(io);
     const env = init.environ_map;
     const arena = init.arena.allocator();
     var argv: std.ArrayList([]const u8) = .empty;
@@ -536,7 +539,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
         .stdin = if (tty) |file| .{ .file = file } else .ignore,
     });
     defer child.kill(io);
-    var service = try io.concurrent(Agent.listen, .{ &agent, &server });
+    var service = try io.concurrent(Agent.listen, .{ &agent, &server, child.id.? });
     defer service.cancel(io);
     return switch (try child.wait(io)) {
         .exited => |status| status,
@@ -547,6 +550,10 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
 
 fn field(text: anytype) [4 + text.len]u8 {
     return mem.toBytes(mem.nativeToBig(u32, text.len)) ++ text.*;
+}
+
+test {
+    _ = peer;
 }
 
 test "agent randomart is stable" {
