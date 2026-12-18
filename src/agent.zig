@@ -10,6 +10,7 @@ const algorithms = [_]key.Algo{ .mldsa87_p384, .mldsa44_ed25519, .p384 };
 
 pub const Action = enum {
     public,
+    last,
     expose,
     remove,
     clear,
@@ -53,6 +54,7 @@ const Agent = struct {
     master: [32]u8,
     gpa: mem.Allocator,
     mutex: Io.Mutex = .init,
+    last_hash: ?[32]u8 = null,
     exposed: std.ArrayList(Identity) = .empty,
     clients: std.atomic.Value(u32) = .init(0),
 
@@ -173,6 +175,9 @@ const Agent = struct {
         var p = try receive(r, &first);
         var binding: ?Binding = null;
         var fingerprint: ?ssh.Fingerprint = null;
+        var derived: [algorithms.len]Identity = undefined;
+        var ids: []const Identity = &.{};
+        var buf: [8192]u8 = undefined;
         if (p.bytes[0] == 27) {
             _ = try p.byte();
             const ext = try p.string();
@@ -183,33 +188,33 @@ const Agent = struct {
             }
             if (!mem.eql(u8, ext, "session-bind@openssh.com")) return error.UnknownExtension;
             binding, fingerprint = try verifyBinding(&p);
+            if (fingerprint) |*fp| {
+                var names: key.Names = .{};
+                names.add(fp);
+                const hash = names.hash.finalResult();
+                try a.mutex.lock(a.io);
+                a.last_hash = hash;
+                a.mutex.unlock(a.io);
+
+                var seed = key.deriveSeed(&a.master, &hash);
+                defer std.crypto.secureZero(u8, &seed);
+
+                var keys: List = .initBuffer(&buf);
+                for (algorithms, &derived) |algo, *id| {
+                    const start = keys.items.len;
+                    try key.buildKeyBlobs(a.io, algo, seed, &keys, .public);
+                    id.* = .{
+                        .algo = algo,
+                        .hash = hash,
+                        .blob = keys.items[start..],
+                        .comment = fp,
+                    };
+                }
+                ids = &derived;
+            }
             try send(w, if (fingerprint != null) &.{6} else &.{28});
             p = try receive(r, &next);
             if (p.bytes[0] != 11) return error.ExpectedList;
-        }
-
-        var derived: [algorithms.len]Identity = undefined;
-        var ids: []const Identity = &.{};
-        var buf: [8192]u8 = undefined;
-        if (fingerprint) |*fp| {
-            var names: key.Names = .{};
-            names.add(fp);
-            const hash = names.hash.finalResult();
-            var seed = key.deriveSeed(&a.master, &hash);
-            defer std.crypto.secureZero(u8, &seed);
-
-            var keys: List = .initBuffer(&buf);
-            for (algorithms, &derived) |algo, *id| {
-                const start = keys.items.len;
-                try key.buildKeyBlobs(a.io, algo, seed, &keys, .public);
-                id.* = .{
-                    .algo = algo,
-                    .hash = hash,
-                    .blob = keys.items[start..],
-                    .comment = fp,
-                };
-            }
-            ids = &derived;
         }
 
         while (true) {
@@ -281,18 +286,22 @@ const Agent = struct {
         const algo = for (std.enums.values(key.Algo)) |algo| {
             if (mem.eql(u8, kind, algo.sshName())) break algo;
         } else return error.UnsupportedAlgorithm;
-        const hash = (try p.take(32))[0..32];
+        const hash = if (action == .last) blk: {
+            try a.mutex.lock(a.io);
+            defer a.mutex.unlock(a.io);
+            break :blk a.last_hash orelse return error.NoVerifiedHost;
+        } else (try p.take(32))[0..32].*;
         try p.end();
         if (action == .remove) {
-            if (!try a.remove(.{ .named = .{ .algo = algo, .hash = hash.* } })) return error.UnknownIdentity;
+            if (!try a.remove(.{ .named = .{ .algo = algo, .hash = hash } })) return error.UnknownIdentity;
             return reply.items;
         }
         if (action == .expose and algo == .rsa4096) return error.UnsupportedAlgorithm;
-        var seed = key.deriveSeed(&a.master, hash);
+        var seed = key.deriveSeed(&a.master, &hash);
         defer std.crypto.secureZero(u8, &seed);
         const start = reply.items.len;
         try key.buildKeyBlobs(a.io, algo, seed, &reply, .public);
-        if (action == .expose) try a.register(algo, hash.*, reply.items[start..]);
+        if (action == .expose) try a.register(algo, hash, reply.items[start..]);
         return reply.items;
     }
 };
@@ -313,7 +322,7 @@ pub fn requestKey(init: std.process.Init, algo: key.Algo, name_hash: *const [32]
     try key.appendSshBytes(&request, ext);
     if (action != .clear) {
         try key.appendSshBytes(&request, algo.sshName());
-        try request.appendSliceBounded(name_hash);
+        if (action != .last) try request.appendSliceBounded(name_hash);
     }
     var writer = stream.writer(io, &.{});
     try send(&writer.interface, request.items);
@@ -323,7 +332,11 @@ pub fn requestKey(init: std.process.Init, algo: key.Algo, name_hash: *const [32]
     var reply = try receive(&reader.interface, buf);
     switch (try reply.byte()) {
         5 => return null, // Agent does not support this extension.
-        28 => return if (action == .remove) error.UnknownIdentity else error.AgentRefused,
+        28 => return switch (action) {
+            .last => error.NoVerifiedHost,
+            .remove => error.UnknownIdentity,
+            else => error.AgentRefused,
+        },
         29 => try reply.expect(ext),
         else => return error.AgentRefused,
     }
@@ -508,7 +521,9 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     };
 }
 
-const field = ssh.field;
+fn field(text: anytype) [4 + text.len]u8 {
+    return mem.toBytes(mem.nativeToBig(u32, text.len)) ++ text.*;
+}
 
 test "agent randomart is stable" {
     const expected =
@@ -621,6 +636,33 @@ test "clear rejects trailing data and succeeds on an empty agent" {
     try t.expectError(error.EndOfStream, a.exchange(&r, &w));
     try t.expectEqualSlices(u8, &(field("\x06") ++ field("\x06")), w.buffered());
     try t.expectEqual(0, a.exposed.items.len);
+}
+
+test "last returns a verified host's key before signing" {
+    const t = std.testing;
+    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
+    const query: Packet = .{ .bytes = &field("ecdsa-sha2-nistp384") };
+    var p = query;
+    var out: [256]u8 = undefined;
+    try t.expectError(error.NoVerifiedHost, a.handle(.last, &p, &out));
+
+    const host = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(2));
+    const session = "0123456789abcdef0123456789abcdef";
+    const kind = field("ssh-ed25519");
+    const pk = kind ++ field(&host.public_key.toBytes());
+    const sig = kind ++ field(&(try host.sign(session, null)).toBytes());
+    const bind = "\x1b".* ++ field("session-bind@openssh.com") ++ field(&pk) ++ field(session) ++ field(&sig) ++ "\x00".*;
+    var r = Io.Reader.fixed(&(field(&bind) ++ field("\x0b")));
+    var buf: [8192]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try t.expectError(error.EndOfStream, a.exchange(&r, &w));
+
+    p = query;
+    var reply: Packet = .{ .bytes = try a.handle(.last, &p, &out) };
+    try t.expectEqual(29, try reply.byte());
+    try reply.expect(Action.last.extension());
+    try t.expect(mem.startsWith(u8, reply.bytes, query.bytes));
+    try t.expect(mem.find(u8, w.buffered(), reply.bytes) != null);
 }
 
 test "public lookup returns one key and rejects trailing data" {

@@ -22,34 +22,34 @@ Building from source requires Zig `0.17.1`.
 
 ```sh
 zig build -Doptimize=fast install -p ~/.local
-
 ```
 
 ## Usage
 
 ### Run the agent
 
-Run `ssh-seed` to start a shell with the agent. Enter a long, unique
-passphrase, then print your public key for the server.
+Start an agent shell, then try connecting. Verify the server fingerprint
+before accepting it. Even if login fails, OpenSSH can ask the agent for
+keys. Run `-x` to print your public key for that server.
 
 ```sh
 ssh-seed
-ssh-seed p384 -x user@example.org
+ssh user@example.org
+ssh-seed p384 -x
 ```
 
 Add the public key to the remote account's `authorized_keys`, then
-connect with `ssh user@example.org`.
+connect again. Use `ssh -S none` to force a fresh connection.
+
+`-x` uses the last host key verified by the running agent. All terminals
+and background jobs sharing the agent can change it. Connections that
+skip the agent or use an unsupported host key leave it unchanged.
 
 To run a single command with the agent, use `--`.
 
 ```sh
 ssh-seed -- ssh user@example.org
 ```
-
-`-x` asks SSH for the server's fingerprint. It works before you have
-login access and needs no seed. On the first connection, verify the
-fingerprint before accepting it. Use brackets around IPv6 addresses,
-even on the default port.
 
 The agent keeps the seed in memory for the lifetime of the command or
 shell. It creates a temporary socket and sets `SSH_AUTH_SOCK` for the
@@ -61,20 +61,19 @@ command.
 
 `ssh-seed` reads the first 32 bytes and leaves any remaining input
 unread. It works with streams like `/dev/urandom` without waiting for
-EOF. The following commands use an existing entry named `seed` in
+EOF. This example uses an existing entry named `seed` in
 [angt/secret](https://github.com/angt/secret).
 
 ```sh
-secret dump seed | ssh-seed p384 -x user@example.org
 secret dump seed | ssh-seed
 ```
 
-Input takes precedence over the agent. Inputs of 1–31 bytes are
-rejected. With a terminal or empty stdin, public key requests first try
-the agent at `SSH_AUTH_SOCK`. If unavailable, `ssh-seed` prompts on
-`/dev/tty`. Starting an agent and exporting a private key (`-s`) always
-require a seed or passphrase. Use `-e` with the running agent and no
-seed on stdin.
+`-x` ignores stdin. For named keys, input takes precedence over the
+agent. Inputs of 1–31 bytes are rejected. With a terminal or empty
+stdin, public key requests first try the agent at `SSH_AUTH_SOCK`. If
+unavailable, `ssh-seed` prompts on `/dev/tty`. Starting an agent and
+exporting a private key (`-s`) always require a seed or passphrase. Use
+`-e` with the running agent and no seed on stdin.
 
 ### Passphrase recovery
 
