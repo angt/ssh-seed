@@ -1,13 +1,16 @@
 const std = @import("std");
-const key = @import("main.zig");
+const Key = @import("key.zig");
 const ssh = @import("ssh.zig");
 const input = @import("seed.zig");
 const peer = @import("peer.zig");
 const Io = std.Io;
 const mem = std.mem;
 const Packet = ssh.Packet;
-const List = std.ArrayList(u8);
-const algorithms = std.enums.values(key.Algo);
+const Algo = ssh.Algo;
+const algorithms = ssh.algorithms;
+const field = ssh.field;
+
+pub const keys_size = 4608;
 
 pub const Action = enum {
     public,
@@ -34,13 +37,13 @@ const Binding = struct { hostkey: []const u8, session: []const u8 };
 const Use = enum { login, sign };
 
 const Identity = struct {
-    algo: key.Algo,
+    algo: Algo,
     hash: [32]u8,
     blob: []const u8,
     comment: []const u8 = "",
     use: Use = .login,
 
-    fn find(ids: []const Identity, blob: []const u8) ?struct { key.Algo, [32]u8, Use } {
+    fn find(ids: []const Identity, blob: []const u8) ?struct { Algo, [32]u8, Use } {
         for (ids) |id| {
             if (mem.eql(u8, id.blob, blob)) return .{ id.algo, id.hash, id.use };
         }
@@ -51,10 +54,9 @@ const Identity = struct {
         return 8 + id.blob.len + id.comment.len;
     }
 
-    fn append(id: Identity, gpa: mem.Allocator, reply: *List) !void {
-        try reply.ensureUnusedCapacity(gpa, id.size());
-        try key.appendSshBytes(reply, id.blob);
-        try key.appendSshBytes(reply, id.comment);
+    fn append(id: Identity, reply: *Io.Writer) !void {
+        try ssh.writeString(reply, id.blob);
+        try ssh.writeString(reply, id.comment);
     }
 };
 
@@ -104,7 +106,7 @@ const Agent = struct {
         };
     }
 
-    fn register(a: *Agent, use: Use, algo: key.Algo, hash: [32]u8, blob: []const u8) !void {
+    fn register(a: *Agent, use: Use, algo: Algo, hash: [32]u8, blob: []const u8) !void {
         try a.mutex.lock(a.io);
         defer a.mutex.unlock(a.io);
         var size: usize = 5 + 8 + blob.len;
@@ -133,7 +135,7 @@ const Agent = struct {
     fn remove(a: *Agent, target: union(enum) {
         all,
         blob: []const u8,
-        named: struct { algo: key.Algo, hash: [32]u8 },
+        named: struct { algo: Algo, hash: [32]u8 },
     }) !bool {
         try a.mutex.lock(a.io);
         defer a.mutex.unlock(a.io);
@@ -154,12 +156,12 @@ const Agent = struct {
     }
 
     // Exposed keys come first so removing them falls back to the host keys.
-    fn list(a: *Agent, use: Use, derived: []const Identity, reply: *List) !void {
-        try reply.appendSlice(a.gpa, &.{ 12, 0, 0, 0, 0 });
+    fn list(a: *Agent, use: Use, derived: []const Identity, reply: *Io.Writer) !void {
+        try reply.writeAll(&.{ 12, 0, 0, 0, 0 });
         // Reserve each derived key once, even if it is also exposed.
         var count: u32 = @intCast(derived.len);
         var listed: [algorithms.len]bool = @splat(false);
-        var room: usize = max_reply - reply.items.len;
+        var room: usize = max_reply - reply.end;
         for (derived) |id| room -= id.size();
         try a.mutex.lock(a.io);
         defer a.mutex.unlock(a.io);
@@ -168,19 +170,19 @@ const Agent = struct {
             for (derived, 0..) |d, i| {
                 if (!mem.eql(u8, d.blob, id.blob)) continue;
                 // An explicit signing restriction also applies to a matching host identity.
-                if (id.use == .sign) count -= 1 else try d.append(a.gpa, reply);
+                if (id.use == .sign) count -= 1 else try d.append(reply);
                 listed[i] = true;
                 continue :exposed;
             }
             if (id.use != use or id.size() > room) continue;
-            try id.append(a.gpa, reply);
+            try id.append(reply);
             room -= id.size();
             count += 1;
         }
         for (derived, 0..) |id, i| {
-            if (!listed[i]) try id.append(a.gpa, reply);
+            if (!listed[i]) try id.append(reply);
         }
-        mem.writeInt(u32, reply.items[1..5], count, .big);
+        mem.writeInt(u32, reply.buffer[1..5], count, .big);
     }
 
     fn exchange(a: *Agent, r: *Io.Reader, w: *Io.Writer) !void {
@@ -192,7 +194,7 @@ const Agent = struct {
         var fingerprint: ssh.Fingerprint = undefined;
         var derived: [algorithms.len]Identity = undefined;
         var ids: []const Identity = &.{};
-        var buf: [8192]u8 = undefined;
+        var buf: [keys_size]u8 = undefined;
         if (p.bytes[0] == 27) {
             _ = try p.byte();
             const ext = try p.string();
@@ -205,24 +207,21 @@ const Agent = struct {
             const b = try verifyBinding(&p);
             binding = b;
             fingerprint = ssh.fingerprint(b.hostkey);
-            var names: key.Names = .{};
+            var names: Key.Names = .{};
             names.add(&fingerprint);
             const hash = names.hash.finalResult();
             try a.mutex.lock(a.io);
             a.last_hash = hash;
             a.mutex.unlock(a.io);
 
-            var seed = key.deriveSeed(&a.master, &hash);
-            defer std.crypto.secureZero(u8, &seed);
-
-            var keys: List = .initBuffer(&buf);
+            var k = Key.derive(&a.master, &hash);
+            defer k.deinit();
+            var keys = Io.Writer.fixed(&buf);
             for (algorithms, &derived) |algo, *id| {
-                const start = keys.items.len;
-                try key.buildKeyBlobs(a.io, algo, seed, &keys, .public);
                 id.* = .{
                     .algo = algo,
                     .hash = hash,
-                    .blob = keys.items[start..],
+                    .blob = try k.public(algo, &keys),
                     .comment = &fingerprint,
                 };
             }
@@ -236,10 +235,12 @@ const Agent = struct {
             switch (try p.byte()) {
                 11 => {
                     try p.end();
-                    var reply: List = .empty;
-                    defer reply.deinit(a.gpa);
-                    try a.list(if (binding != null) .login else .sign, ids, &reply);
-                    try send(w, reply.items);
+                    // The request is consumed. Reuse its storage before growing on the heap.
+                    var storage: std.heap.BufferFirstAllocator = .init(&next, a.gpa);
+                    var reply = try Io.Writer.Allocating.initCapacity(storage.allocator(), next.len);
+                    defer reply.deinit();
+                    try a.list(if (binding != null) .login else .sign, ids, &reply.writer);
+                    try send(w, reply.written());
                 },
                 13 => try a.sign(w, &p, ids, binding),
                 18, 19 => |op| {
@@ -276,67 +277,61 @@ const Agent = struct {
             checkSshSig(data) catch return send(w, &.{5});
         }
 
-        var seed = key.deriveSeed(&a.master, &hash);
-        defer std.crypto.secureZero(u8, &seed);
-        var signature_buf: [4864]u8 = undefined;
-        var signature: List = .initBuffer(&signature_buf);
-        try key.buildKeyBlobs(a.io, algo, seed, &signature, .{ .sign = data });
-        const len: u32 = @intCast(8 + name.len + signature.items.len);
-        try w.writeInt(u32, 5 + len, .big);
-        try w.writeByte(14);
-        try w.writeInt(u32, len, .big);
-        try writeString(w, name);
-        try writeString(w, signature.items);
-        try w.flush();
+        var k = Key.derive(&a.master, &hash);
+        defer k.deinit();
+        var buf: [4864]u8 = undefined;
+        var reply = Io.Writer.fixed(&buf);
+        try reply.writeByte(14); // SSH_AGENT_SIGN_RESPONSE
+        const signature = try ssh.startString(&reply);
+        try ssh.writeString(&reply, name);
+        const raw = try ssh.startString(&reply);
+        try k.sign(a.io, algo, data, &reply);
+        ssh.endString(&reply, raw);
+        ssh.endString(&reply, signature);
+        try send(w, reply.buffered());
     }
 
     fn handle(a: *Agent, action: Action, p: *Packet, buf: []u8) ![]const u8 {
-        var reply: List = .initBuffer(buf);
-        try reply.appendBounded(29); // SSH_AGENT_EXTENSION_RESPONSE
-        try key.appendSshBytes(&reply, action.extension());
+        var reply = Io.Writer.fixed(buf);
+        try reply.writeByte(29); // SSH_AGENT_EXTENSION_RESPONSE
+        try ssh.writeString(&reply, action.extension());
         if (action == .clear) {
             try p.end();
             _ = try a.remove(.all);
-            return reply.items;
+            return reply.buffered();
         }
+
         const kind = try p.string();
+        const algo = if (action == .last and kind.len == 0) null else try Algo.fromSshName(kind);
         const hash = if (action == .last) blk: {
             try a.mutex.lock(a.io);
             defer a.mutex.unlock(a.io);
             break :blk a.last_hash orelse return error.NoVerifiedHost;
         } else (try p.take(32))[0..32].*;
         try p.end();
-        // An empty algorithm requests all three keys for the same host.
-        if (action == .last and kind.len == 0) {
-            var seed = key.deriveSeed(&a.master, &hash);
-            defer std.crypto.secureZero(u8, &seed);
-            for (algorithms) |algo| {
-                const len = try reply.addManyAsArrayBounded(4);
-                const start = reply.items.len;
-                try key.buildKeyBlobs(a.io, algo, seed, &reply, .public);
-                mem.writeInt(u32, len, @intCast(reply.items.len - start), .big);
-            }
-            return reply.items;
-        }
-        const algo = for (algorithms) |algo| {
-            if (mem.eql(u8, kind, algo.sshName())) break algo;
-        } else return error.UnsupportedAlgorithm;
+
         if (action == .remove) {
-            if (!try a.remove(.{ .named = .{ .algo = algo, .hash = hash } })) return error.UnknownIdentity;
-            return reply.items;
+            if (!try a.remove(.{ .named = .{ .algo = algo.?, .hash = hash } })) return error.UnknownIdentity;
+            return reply.buffered();
         }
-        var seed = key.deriveSeed(&a.master, &hash);
-        defer std.crypto.secureZero(u8, &seed);
-        const start = reply.items.len;
-        try key.buildKeyBlobs(a.io, algo, seed, &reply, .public);
-        if (action.registers()) try a.register(if (action == .sign) .sign else .login, algo, hash, reply.items[start..]);
-        return reply.items;
+
+        var k = Key.derive(&a.master, &hash);
+        defer k.deinit();
+        if (algo) |id| {
+            const blob = try k.public(id, &reply);
+            if (action.registers()) try a.register(if (action == .sign) .sign else .login, id, hash, blob);
+        } else for (algorithms) |id| {
+            const start = try ssh.startString(&reply);
+            _ = try k.public(id, &reply);
+            ssh.endString(&reply, start);
+        }
+        return reply.buffered();
     }
 };
 
-const Keys = [algorithms.len]?struct { key.Algo, []const u8 };
+const Keys = std.EnumMap(Algo, []const u8);
 
-pub fn requestKeys(init: std.process.Init, algo: ?key.Algo, name_hash: *const [32]u8, action: Action, buf: []u8) !?Keys {
+pub fn requestKeys(init: std.process.Init, algo: ?Algo, name_hash: *const [32]u8, action: Action, buf: []u8) !?Keys {
     const io = init.io;
     const path = init.environ_map.get("SSH_AUTH_SOCK") orelse return null;
     if (path.len == 0) return null;
@@ -346,16 +341,16 @@ pub fn requestKeys(init: std.process.Init, algo: ?key.Algo, name_hash: *const [3
         else => return null,
     };
     defer stream.close(io);
-    var request: List = .initBuffer(buf);
-    try request.appendBounded(27); // SSH_AGENTC_EXTENSION
+    var request = Io.Writer.fixed(buf);
+    try request.writeByte(27); // SSH_AGENTC_EXTENSION
     const ext = action.extension();
-    try key.appendSshBytes(&request, ext);
+    try ssh.writeString(&request, ext);
     if (action != .clear) {
-        try key.appendSshBytes(&request, if (algo) |id| id.sshName() else "");
-        if (action != .last) try request.appendSliceBounded(name_hash);
+        try ssh.writeString(&request, if (algo) |id| id.sshName() else "");
+        if (action != .last) try request.writeAll(name_hash);
     }
     var writer = stream.writer(io, &.{});
-    try send(&writer.interface, request.items);
+    try send(&writer.interface, request.buffered());
 
     var rb: [4]u8 = undefined;
     var reader = stream.reader(io, &rb);
@@ -372,16 +367,16 @@ pub fn requestKeys(init: std.process.Init, algo: ?key.Algo, name_hash: *const [3
     }
     if (action == .remove or action == .clear) {
         try reply.end();
-        return @splat(null);
+        return .empty;
     }
-    const requested: []const key.Algo = if (algo) |id| &.{id} else algorithms;
-    var keys: Keys = @splat(null);
-    for (requested, 0..) |id, i| {
+    const requested: []const Algo = if (algo) |id| &.{id} else algorithms;
+    var keys: Keys = .empty;
+    for (requested) |id| {
         const blob = if (algo == null) try reply.string() else try reply.take(reply.bytes.len);
-        if (blob.len > 3072) return error.InvalidLength;
+        if (blob.len > Key.public_size) return error.InvalidLength;
         var p: Packet = .{ .bytes = blob };
         try p.expect(id.sshName());
-        keys[i] = .{ id, blob };
+        keys.put(id, blob);
     }
     try reply.end();
     return keys;
@@ -435,13 +430,8 @@ fn receive(r: *Io.Reader, buf: []u8) !Packet {
     return .{ .bytes = buf[0..n] };
 }
 
-fn writeString(w: *Io.Writer, bytes: []const u8) !void {
-    try w.writeInt(u32, @intCast(bytes.len), .big);
-    try w.writeAll(bytes);
-}
-
 fn send(w: *Io.Writer, bytes: []const u8) !void {
-    try writeString(w, bytes);
+    try ssh.writeString(w, bytes);
     try w.flush();
 }
 
@@ -514,14 +504,10 @@ fn socketPath(init: std.process.Init, buf: *SocketPath) ![:0]const u8 {
         return error.NameTooLong;
 }
 
-pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
+pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     const io = init.io;
     try peer.check(io);
     const env = init.environ_map;
-    const arena = init.arena.allocator();
-    var argv: std.ArrayList([]const u8) = .empty;
-    while (args.next()) |arg| try argv.append(arena, arg);
-
     var buf: SocketPath = undefined;
     const path = try socketPath(init, &buf);
     var agent: Agent = .{ .io = io, .gpa = init.gpa, .master = undefined };
@@ -534,10 +520,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
     // Keep the seed stream out of the child, even if it is a seekable file.
     const tty = try input.openTty(io);
     defer if (tty) |file| file.close(io);
-    if (argv.items.len == 0) {
-        if (tty == null) return error.NoTerminal;
-        try argv.append(arena, env.get("SHELL") orelse "/bin/sh");
-    }
+    if (args.len == 0 and tty == null) return error.NoTerminal;
 
     const addr = try Io.net.UnixAddress.init(path);
     var server = try addr.listen(io, .{});
@@ -555,7 +538,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
 
     childSignals();
     var child = try std.process.spawn(io, .{
-        .argv = argv.items,
+        .argv = if (args.len == 0) &.{env.get("SHELL") orelse "/bin/sh"} else args,
         .environ_map = env,
         .stdin = if (tty) |file| .{ .file = file } else .ignore,
     });
@@ -567,10 +550,6 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !u8 {
         .signal => |sig| @intCast(128 + @as(u16, @intCast(@backingInt(sig)))),
         else => 1,
     };
-}
-
-fn field(text: anytype) [4 + text.len]u8 {
-    return mem.toBytes(mem.nativeToBig(u32, text.len)) ++ text.*;
 }
 
 test {
@@ -641,12 +620,12 @@ test "exposed keys come first and each key appears once" {
     }
     try t.expectEqual(16, a.exposed.items.len);
 
-    var reply: List = .empty;
-    defer reply.deinit(t.allocator);
+    var reply: Io.Writer.Allocating = .init(a.gpa);
+    defer reply.deinit();
     try a.register(.sign, .p384, @splat(17), "signing");
     const host: Identity = .{ .algo = .p384, .hash = @splat(16), .blob = "host" };
-    try a.list(.login, &.{ host, a.exposed.items[15] }, &reply);
-    var p: Packet = .{ .bytes = reply.items };
+    try a.list(.login, &.{ host, a.exposed.items[15] }, &reply.writer);
+    var p: Packet = .{ .bytes = reply.written() };
     try t.expectEqual(12, try p.byte());
     try t.expectEqual(17, try p.int());
     for (0..16) |i| {
@@ -656,6 +635,32 @@ test "exposed keys come first and each key appears once" {
     try p.expect("host");
     try p.expect("");
     try p.end();
+}
+
+test "large identity lists grow beyond the request buffer" {
+    const t = std.testing;
+    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(0) };
+    defer a.clear();
+    var blob: [2048]u8 = @splat(0);
+    for (0..10) |i| {
+        blob[0] = @intCast(i);
+        try a.register(.sign, .p384, @splat(0), &blob);
+    }
+    var r = Io.Reader.fixed(&field("\x0b"));
+    var out: [22000]u8 = undefined;
+    var w = Io.Writer.fixed(&out);
+    try t.expectError(error.EndOfStream, a.exchange(&r, &w));
+    var wire: Packet = .{ .bytes = w.buffered() };
+    var reply: Packet = .{ .bytes = try wire.string() };
+    try wire.end();
+    try t.expectEqual(12, try reply.byte());
+    try t.expectEqual(10, try reply.int());
+    var it = mem.reverseIterator(a.exposed.items);
+    while (it.next()) |id| {
+        try reply.expect(id.blob);
+        try reply.expect("");
+    }
+    try reply.end();
 }
 
 test "signing keys stay out of login even if also derived for the host" {
@@ -668,10 +673,10 @@ test "signing keys stay out of login even if also derived for the host" {
     try t.expectEqual(1, a.exposed.items.len);
     try t.expectError(error.ConflictingUse, a.register(.login, host.algo, host.hash, host.blob));
 
-    var reply: List = .empty;
-    defer reply.deinit(t.allocator);
-    try a.list(.login, &.{host}, &reply);
-    try t.expectEqualSlices(u8, "\x0c\x00\x00\x00\x00", reply.items);
+    var reply: Io.Writer.Allocating = .init(a.gpa);
+    defer reply.deinit();
+    try a.list(.login, &.{host}, &reply.writer);
+    try t.expectEqualSlices(u8, "\x0c\x00\x00\x00\x00", reply.written());
     const binding: Binding = .{ .session = "id", .hostkey = "host" };
     const auth = field("id") ++ "\x32".* ++ field("user") ++ field("ssh-connection") ++
         field("publickey") ++ "\x01".* ++ field("ecdsa-sha2-nistp384") ++ field("key");
@@ -754,10 +759,11 @@ test "clear rejects trailing data and succeeds on an empty agent" {
 
 test "last returns a verified host's key before signing" {
     const t = std.testing;
-    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
+    // The usual list of three identities must fit without allocating.
+    var a: Agent = .{ .io = t.io, .gpa = t.failing_allocator, .master = @splat(1) };
     const query: Packet = .{ .bytes = &field("ecdsa-sha2-nistp384") };
     var p = query;
-    var out: [4608]u8 = undefined;
+    var out: [keys_size]u8 = undefined;
     try t.expectError(error.NoVerifiedHost, a.handle(.last, &p, &out));
 
     const host = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(2));
@@ -810,9 +816,9 @@ test "public lookup returns one key and rejects trailing data" {
     var reply = try receive(&response, &raw);
     try t.expectEqual(29, try reply.byte());
     try reply.expect(Action.public.extension());
-    var expected: List = .initBuffer(&buf);
-    try key.buildKeyBlobs(t.io, .p384, key.deriveSeed(&a.master, &hash), &expected, .public);
-    try t.expectEqualSlices(u8, expected.items, reply.bytes);
+    var expected = Io.Writer.fixed(&buf);
+    const k = Key.derive(&a.master, &hash);
+    try t.expectEqualSlices(u8, try k.public(.p384, &expected), reply.bytes);
     try t.expectEqual(0, a.exposed.items.len);
 
     r = Io.Reader.fixed(&field(&(request ++ "\x00".*)));
@@ -838,20 +844,41 @@ test "sign only authentication for this session, host and offered key" {
 
 test "each offered algorithm signs and verifies the exact session" {
     const t = std.testing;
-    var pk_buf: [3072]u8 = undefined;
-    var raw_buf: [4864]u8 = undefined;
-    var proof_buf: [5000]u8 = undefined;
+    var a: Agent = .{ .io = t.io, .gpa = t.allocator, .master = @splat(1) };
+    const binding: Binding = .{ .session = "id", .hostkey = "host" };
+    const auth = field("id") ++ "\x32".* ++ field("user") ++ field("ssh-connection") ++ field("publickey") ++ "\x01".*;
+    const hash: [32]u8 = @splat(2);
+    const k = Key.derive(&a.master, &hash);
     for (algorithms) |algo| {
-        var pk: List = .initBuffer(&pk_buf);
-        var sig: List = .initBuffer(&raw_buf);
-        var proof: List = .initBuffer(&proof_buf);
-        try key.buildKeyBlobs(t.io, algo, @splat(1), &pk, .public);
-        try key.buildKeyBlobs(t.io, algo, @splat(1), &sig, .{ .sign = "session" });
-        try key.appendSshBytes(&proof, algo.sshName());
-        try key.appendSshBytes(&proof, sig.items);
-        try ssh.verifyHost(pk.items, proof.items, "session");
-        if (ssh.verifyHost(pk.items, proof.items, "different")) |_| return error.AcceptedWrongSession else |_| {}
-        proof.items[proof.items.len - 1] ^= 1;
-        if (ssh.verifyHost(pk.items, proof.items, "session")) |_| return error.AcceptedBadSignature else |_| {}
+        var pk_buf: [Key.public_size]u8 = undefined;
+        var pub_out = Io.Writer.fixed(&pk_buf);
+        const pk = try k.public(algo, &pub_out);
+        const id: Identity = .{ .algo = algo, .hash = hash, .blob = pk };
+
+        var request_buf: [8192]u8 = undefined;
+        var request = Io.Writer.fixed(&request_buf);
+        try ssh.writeString(&request, pk);
+        const start = try ssh.startString(&request);
+        try request.writeAll(&auth);
+        try ssh.writeString(&request, algo.sshName());
+        try ssh.writeString(&request, pk);
+        ssh.endString(&request, start);
+        const msg = request.buffered()[start..];
+        try request.writeInt(u32, 0, .big);
+
+        var p: Packet = .{ .bytes = request.buffered() };
+        var buf: [5000]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try a.sign(&w, &p, &.{id}, binding);
+        var wire: Packet = .{ .bytes = w.buffered() };
+        var reply: Packet = .{ .bytes = try wire.string() };
+        try wire.end();
+        try t.expectEqual(14, try reply.byte());
+        const proof = try reply.string();
+        try reply.end();
+        try ssh.verifyHost(pk, proof, msg);
+        if (ssh.verifyHost(pk, proof, "different")) |_| return error.AcceptedWrongSession else |_| {}
+        buf[w.end - 1] ^= 1;
+        if (ssh.verifyHost(pk, proof, msg)) |_| return error.AcceptedBadSignature else |_| {}
     }
 }

@@ -1,12 +1,67 @@
 // SSH wire formats shared by host verification and user authentication.
 const std = @import("std");
-const key = @import("main.zig");
 const crypto = std.crypto;
+const Writer = std.Io.Writer;
 const mem = std.mem;
-const Ed25519 = crypto.sign.Ed25519;
-const P384 = crypto.sign.ecdsa.EcdsaP384Sha384;
-const ML44 = crypto.sign.mldsa.MLDSA44;
-const ML87 = crypto.sign.mldsa.MLDSA87;
+pub const Ed25519 = crypto.sign.Ed25519;
+pub const P384 = crypto.sign.ecdsa.EcdsaP384Sha384;
+
+/// Agent preference order, also used by -x.
+pub const Algo = enum {
+    @"mldsa87-p384",
+    @"mldsa44-ed25519",
+    p384,
+
+    pub fn sshName(self: Algo) []const u8 {
+        return switch (self) {
+            .p384 => "ecdsa-sha2-nistp384",
+            inline else => |algo| "ssh-" ++ @tagName(algo),
+        };
+    }
+
+    pub fn fromSshName(name: []const u8) !Algo {
+        for (algorithms) |algo| if (mem.eql(u8, name, algo.sshName())) return algo;
+        return error.UnsupportedAlgorithm;
+    }
+
+    pub fn mlDsa(comptime algo: Algo) type {
+        return switch (algo) {
+            .@"mldsa44-ed25519" => crypto.sign.mldsa.MLDSA44,
+            .@"mldsa87-p384" => crypto.sign.mldsa.MLDSA87,
+            .p384 => unreachable,
+        };
+    }
+};
+
+pub const algorithms = std.enums.values(Algo);
+
+pub fn writeString(w: *Writer, bytes: []const u8) !void {
+    try w.writeInt(u32, @intCast(bytes.len), .big);
+    try w.writeAll(bytes);
+}
+
+/// A length-prefixed field assembled in place in a buffered packet.
+pub fn startString(w: *Writer) !usize {
+    try w.writeInt(u32, 0, .big);
+    return w.end;
+}
+
+pub fn endString(w: *Writer, start: usize) void {
+    mem.writeInt(u32, w.buffer[start - 4 ..][0..4], @intCast(w.end - start), .big);
+}
+
+pub fn writeMpint(w: *Writer, bytes: []const u8) !void {
+    const n = mem.trimStart(u8, bytes, "\x00");
+    const pad = n.len != 0 and n[0] >= 128;
+    try w.writeInt(u32, @intCast(n.len + @intFromBool(pad)), .big);
+    if (pad) try w.writeByte(0);
+    try w.writeAll(n);
+}
+
+/// SSH string with a statically known size.
+pub fn field(bytes: anytype) [4 + bytes.len]u8 {
+    return mem.toBytes(mem.nativeToBig(u32, bytes.len)) ++ bytes.*;
+}
 
 pub const Packet = struct {
     bytes: []const u8,
@@ -46,40 +101,40 @@ pub const Packet = struct {
     }
 };
 
-fn label(comptime algo: key.Algo) []const u8 {
+fn label(comptime algo: Algo) []const u8 {
     return switch (algo) {
-        .mldsa44_ed25519 => "COMPSIG-MLDSA44-Ed25519-SHA512",
-        .mldsa87_p384 => "COMPSIG-MLDSA87-ECDSA-P384-SHA512",
+        .@"mldsa44-ed25519" => "COMPSIG-MLDSA44-Ed25519-SHA512",
+        .@"mldsa87-p384" => "COMPSIG-MLDSA87-ECDSA-P384-SHA512",
         else => unreachable,
     };
 }
 
 // draft-ietf-sshm-composite-sigs, empty application context.
 const prefix = "CompositeAlgorithmSignatures2025";
-fn composite(comptime algo: key.Algo, data: []const u8) [prefix.len + label(algo).len + 1 + 64]u8 {
+fn composite(comptime algo: Algo, data: []const u8) [prefix.len + label(algo).len + 1 + 64]u8 {
     var hash: [64]u8 = undefined;
     crypto.hash.sha2.Sha512.hash(data, &hash, .{});
     const header = comptime prefix ++ label(algo) ++ "\x00";
     return header.* ++ hash;
 }
 
-pub fn signEc(io: std.Io, out: *std.ArrayList(u8), kp: *const P384.KeyPair, msg: []const u8) !void {
+pub fn signEc(io: std.Io, out: *Writer, kp: *const P384.KeyPair, msg: []const u8) !void {
     var noise: [P384.noise_length]u8 = undefined;
     try io.randomSecure(&noise);
     const sig = try kp.sign(msg, noise);
-    try key.appendSshMpint(out, &sig.r);
-    try key.appendSshMpint(out, &sig.s);
+    try writeMpint(out, &sig.r);
+    try writeMpint(out, &sig.s);
 }
 
-pub fn signHybrid(io: std.Io, out: *std.ArrayList(u8), comptime algo: key.Algo, pq: anytype, ec: anytype, data: []const u8) !void {
+pub fn signHybrid(io: std.Io, out: *Writer, comptime algo: Algo, pq: anytype, ec: anytype, data: []const u8) !void {
     const msg = composite(algo, data);
     var noise: [32]u8 = undefined;
     try io.randomSecure(&noise);
     const sig = try pq.signWithContext(&msg, noise, label(algo));
-    try out.appendSliceBounded(&sig.toBytes());
-    if (algo == .mldsa87_p384) return signEc(io, out, ec, &msg);
+    try out.writeAll(&sig.toBytes());
+    if (algo == .@"mldsa87-p384") return signEc(io, out, ec, &msg);
     const ed = try ec.sign(&msg, null);
-    try out.appendSliceBounded(&ed.toBytes());
+    try out.writeAll(&ed.toBytes());
 }
 
 fn verifyEd(pk: []const u8, sig: []const u8, msg: []const u8) !void {
@@ -119,8 +174,8 @@ fn verifyRsa(pk: *Packet, name: []const u8, sig: []const u8, msg: []const u8) !v
     return error.UnsupportedAlgorithm;
 }
 
-fn verifyHybrid(comptime algo: key.Algo, raw: []const u8, sig: []const u8, msg: []const u8) !void {
-    const Ml = if (algo == .mldsa44_ed25519) ML44 else ML87;
+fn verifyHybrid(comptime algo: Algo, raw: []const u8, sig: []const u8, msg: []const u8) !void {
+    const Ml = algo.mlDsa();
     const pk_len = Ml.PublicKey.encoded_length;
     const sig_len = Ml.Signature.encoded_length;
     if (raw.len < pk_len or sig.len < sig_len) return error.InvalidLength;
@@ -128,7 +183,7 @@ fn verifyHybrid(comptime algo: key.Algo, raw: []const u8, sig: []const u8, msg: 
     const signature = try Ml.Signature.fromBytes(sig[0..sig_len].*);
     const m = composite(algo, msg);
     try signature.verifyWithContext(&m, pk, label(algo));
-    if (algo == .mldsa44_ed25519)
+    if (algo == .@"mldsa44-ed25519")
         return verifyEd(raw[pk_len..], sig[sig_len..], &m);
     var ec: Packet = .{ .bytes = raw[pk_len..] };
     try verifyEc(P384, try ec.string(), sig[sig_len..], &m);
@@ -161,13 +216,12 @@ pub fn verifyHost(hostkey: []const u8, signature: []const u8, session: []const u
     } else if (mem.eql(u8, kind, "ecdsa-sha2-nistp256")) {
         try pk.expect("nistp256");
         try verifyEc(crypto.sign.ecdsa.EcdsaP256Sha256, try pk.string(), raw, session);
-    } else if (mem.eql(u8, kind, "ecdsa-sha2-nistp384")) {
-        try pk.expect("nistp384");
-        try verifyEc(P384, try pk.string(), raw, session);
-    } else if (mem.eql(u8, kind, "ssh-mldsa44-ed25519")) {
-        try verifyHybrid(.mldsa44_ed25519, try pk.string(), raw, session);
-    } else if (mem.eql(u8, kind, "ssh-mldsa87-p384")) {
-        try verifyHybrid(.mldsa87_p384, try pk.string(), raw, session);
-    } else return error.UnsupportedAlgorithm;
+    } else switch (try Algo.fromSshName(kind)) {
+        .p384 => {
+            try pk.expect("nistp384");
+            try verifyEc(P384, try pk.string(), raw, session);
+        },
+        inline else => |algo| try verifyHybrid(algo, try pk.string(), raw, session),
+    }
     try pk.end();
 }
