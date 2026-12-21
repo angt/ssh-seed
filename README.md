@@ -12,7 +12,6 @@ can verify.
 | `mldsa44-ed25519` (default) | ML-DSA-44 + Ed25519 hybrid     | `ssh-mldsa44-ed25519` |
 | `mldsa87-p384`              | ML-DSA-87 + ECDSA P-384 hybrid | `ssh-mldsa87-p384`    |
 | `p384`                      | ECDSA P-384                    | `ecdsa-sha2-nistp384` |
-| `rsa4096`                   | 4096-bit RSA                   | `ssh-rsa`             |
 
 ## Install from a release
 
@@ -32,15 +31,16 @@ zig build -Doptimize=fast -p ~/.local
 
 Start an agent shell, then try connecting. Verify the server fingerprint
 before accepting it. Even if login fails, OpenSSH can ask the agent for
-keys. Run `-x` to print your public key for that server.
+keys. Run `-x` to print the three server-specific public keys in agent
+order, or `p384 -x` to print just the P-384 key.
 
 ```sh
 ssh-seed
 ssh user@example.org
-ssh-seed p384 -x
+ssh-seed -x
 ```
 
-Add the public key to the remote account's `authorized_keys`, then
+Add the keys you want to the remote account's `authorized_keys`, then
 connect again. Use `ssh -S none` to force a fresh connection.
 
 `-x` uses the last host key verified by the running agent. All terminals
@@ -94,14 +94,14 @@ tested across users.
 
 ### Host and algorithm selection
 
-The agent derives one identity per server key. Servers that share a key
-share an identity. Before a server changes keys, add your new public key
-to the server. Keep SSH host key checking enabled.
+Servers that share a host key share the same identities. Before a server
+changes its host key, add your new public keys to the server. Keep SSH
+host key checking enabled.
 
 The agent offers `mldsa87-p384`, `mldsa44-ed25519`, then `p384`. OpenSSH
 selects a supported key that the server has authorized. Register only
-the algorithms you want to allow. RSA-4096 remains available through the
-CLI. Use `IdentitiesOnly no` for automatic selection.
+the algorithms you want to allow. Use `IdentitiesOnly no` for automatic
+selection.
 
 ### Expose a key
 
@@ -142,32 +142,4 @@ and keep the same algorithm and name to preserve the public key.
     defaultKeyCommand = sh -c 'printf key:: && ssh-seed -S p384 github/sign'
 [commit]
     gpgsign = true
-```
-
-### Store a fresh 32-byte binary seed (optional)
-
-```sh
-head -c 32 /dev/urandom | secret set seed
-```
-
-### Print public key
-
-Use `ssh-seed mldsa44-ed25519` for the default key with no name. You can
-use several names, like `my-old-server 2026 reset`. Use the same
-arguments in the same order when you load the private key. Names are
-case-sensitive. Quoting the whole phrase makes it one name and gives a
-different key. Algorithm names and words starting with `-` are reserved.
-
-```sh
-secret show seed | ssh-seed my-old-server 2026 reset
-secret show seed | ssh-seed p384 work-server
-
-```
-
-### Load private key into ssh-agent (10 min)
-
-```sh
-secret show seed | ssh-seed -s my-old-server 2026 reset | ssh-add -t 600 -
-secret show seed | ssh-seed p384 -s -C angt work-server | ssh-add -t 600 -
-
 ```

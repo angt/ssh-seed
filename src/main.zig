@@ -2,7 +2,6 @@ const std = @import("std");
 const agent = @import("agent.zig");
 const input = @import("seed.zig");
 const ssh = @import("ssh.zig");
-const rsa = @import("rsa4096.zig");
 const mem = std.mem;
 const Ed25519 = std.crypto.sign.Ed25519;
 const P384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -14,18 +13,17 @@ const has_posix = input.has_posix;
 const pub_line_buf_size = 4200;
 const pem_buf_size = 9216;
 
+/// Declaration order determines the order of agent identities and -x output.
 pub const Algo = enum {
-    mldsa44_ed25519,
     mldsa87_p384,
+    mldsa44_ed25519,
     p384,
-    rsa4096,
 
     pub fn sshName(self: Algo) []const u8 {
         return switch (self) {
             .mldsa44_ed25519 => "ssh-mldsa44-ed25519",
             .mldsa87_p384 => "ssh-mldsa87-p384",
             .p384 => "ecdsa-sha2-nistp384",
-            .rsa4096 => "ssh-rsa",
         };
     }
 
@@ -33,7 +31,6 @@ pub const Algo = enum {
         if (mem.eql(u8, arg, "mldsa44-ed25519")) return .mldsa44_ed25519;
         if (mem.eql(u8, arg, "mldsa87-p384")) return .mldsa87_p384;
         if (mem.eql(u8, arg, "p384")) return .p384;
-        if (mem.eql(u8, arg, "rsa4096")) return .rsa4096;
         return null;
     }
 };
@@ -109,31 +106,6 @@ pub fn buildKeyBlobs(
     const name = algo.sshName();
 
     switch (algo) {
-        .rsa4096 => {
-            if (op == .sign) return error.UnsupportedAlgorithm;
-            var seed: [32]u8 = undefined;
-            defer std.crypto.secureZero(u8, &seed);
-            HkdfSha256.expand(&seed, "ssh-rsa4096", prk);
-
-            var n: [512]u8 = undefined;
-            const e = [_]u8{ 1, 0, 1 }; // 65537
-            var sk: rsa.Private = undefined;
-            defer std.crypto.secureZero(u8, mem.asBytes(&sk));
-            try rsa.generate(io, &seed, &n, if (priv_sec != null) &sk else null);
-
-            try appendSshBytes(out, name);
-            try appendSshMpint(out, &e);
-            try appendSshMpint(out, &n);
-            if (priv_sec) |ps| {
-                try appendSshBytes(ps, name);
-                try appendSshMpint(ps, &n);
-                try appendSshMpint(ps, &e);
-                try appendSshMpint(ps, &sk.d);
-                try appendSshMpint(ps, &sk.iqmp);
-                try appendSshMpint(ps, &sk.p);
-                try appendSshMpint(ps, &sk.q);
-            }
-        },
         .mldsa44_ed25519 => {
             var mldsa_seed: [32]u8 = undefined;
             var ed_seed: [32]u8 = undefined;
@@ -317,14 +289,13 @@ fn printUsage(io: std.Io) !void {
         \\  mldsa44-ed25519  ML-DSA-44 + Ed25519 hybrid (default)
         \\  mldsa87-p384     ML-DSA-87 + P-384 hybrid
         \\  p384             ECDSA P-384
-        \\  rsa4096          RSA 4096
         \\
         \\Options:
         \\  -s               print the private key instead of the public key
         \\  -e               expose for SSH login and print the public key
         \\  -S               expose for SSH signatures and print the public key
         \\  -d               remove this key from the agent
-        \\  -x               print your public key for the last host
+        \\  -x               print keys for the last host (all unless algo is given)
         \\  -D               remove all exposed keys from the agent
         \\  -C <comment>     attach a comment to the key
         \\  -h, --help       show this help
@@ -339,7 +310,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
     }
 
-    var algo: Algo = .mldsa44_ed25519;
+    var selected: ?Algo = null;
     var want_private = false;
     var action: agent.Action = .public;
     var comment: []const u8 = "";
@@ -382,7 +353,10 @@ pub fn main(init: std.process.Init) !u8 {
                 else => return error.InvalidArgument,
             };
         } else if (Algo.parse(arg)) |parsed| {
-            algo = parsed;
+            selected = parsed;
+        } else if (mem.eql(u8, arg, "rsa4096")) {
+            // Never interpret the removed algorithm as a key name.
+            return error.UnsupportedAlgorithm;
         } else if (arg.len > 0 and arg[0] != '-') {
             state = .names;
             names.add(arg);
@@ -397,8 +371,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    const algo = selected orelse .mldsa44_ed25519;
     if (action != .public and want_private) return error.InvalidArgument;
-    if ((action.registers() or action == .remove) and algo == .rsa4096) return error.UnsupportedAlgorithm;
     const name_hash = names.hash.finalResult();
     const removing = action == .remove or action == .clear;
     var master_seed: [32]u8 = undefined;
@@ -408,11 +382,13 @@ pub fn main(init: std.process.Init) !u8 {
     const from_stdin = !removing and action != .last and try input.readStdin(io, &master_seed);
     if (action.registers() and from_stdin) return error.InvalidArgument;
     if (!from_stdin and has_posix and !want_private) {
-        var buf: [3072]u8 = undefined;
-        if (try agent.requestKey(init, algo, &name_hash, action, &buf)) |blob| {
-            if (removing) return 0;
-            const line = try formatPublicBlob(algo, blob, comment, &out_buf);
-            try stdout.writeStreamingAll(io, line);
+        var buf: [4608]u8 = undefined;
+        if (try agent.requestKeys(init, if (action == .last) selected else algo, &name_hash, action, &buf)) |keys| {
+            for (keys) |entry| {
+                const id, const blob = entry orelse break;
+                const line = try formatPublicBlob(id, blob, comment, &out_buf);
+                try stdout.writeStreamingAll(io, line);
+            }
             return 0;
         }
     }
@@ -456,14 +432,6 @@ test "all algorithms deterministic public and private keys" {
         const k2 = try formatPublicKey(std.testing.io, algo, seed, "test key", &pub2);
         try std.testing.expectFmt(k2, "{s} test key\n", .{k1[0 .. k1.len - 1]});
         try std.testing.expect(mem.startsWith(u8, k1, algo.sshName()));
-        if (algo == .rsa4096) {
-            const encoded = k1["ssh-rsa ".len .. k1.len - 1];
-            var blob: [535]u8 = undefined;
-            try std.base64.standard.Decoder.decode(&blob, encoded);
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(&blob, &digest, .{});
-            try std.testing.expectEqualStrings("8a6d725dbaec64f48e4a86ed48e26f6dd2c36033843ad90bd0ce281797a55e05", &std.fmt.bytesToHex(digest, .lower));
-        }
         var pem_buf: [pem_buf_size]u8 = undefined;
         defer std.crypto.secureZero(u8, &pem_buf);
         const pem = try formatPrivateKeyPem(std.testing.io, algo, seed, 0x11223344, "test key", &pem_buf);
